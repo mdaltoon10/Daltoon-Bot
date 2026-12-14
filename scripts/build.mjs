@@ -195,27 +195,23 @@ const distDir = path.join(rootDir, "dist");
 safeRm(distDir);
 
 const viteBin = path.join(rootDir, "node_modules", "vite", "bin", "vite.js");
-const esbuildBin = path.join(rootDir, "node_modules", "esbuild", "bin", "esbuild");
 
 if (!fs.existsSync(viteBin)) {
   throw new Error(`Vite CLI not found at ${viteBin}. Run npm install first.`);
 }
-if (!fs.existsSync(esbuildBin)) {
-  throw new Error(`Esbuild CLI not found at ${esbuildBin}. Run npm install first.`);
-}
 
 execFileSync(process.execPath, [viteBin, "build"], { stdio: "inherit", cwd: rootDir, env: buildEnv });
-execFileSync(
-  process.execPath,
-  [
-    esbuildBin,
-    "server.ts",
-    "--bundle",
-    "--platform=node",
-    "--format=cjs",
-    "--packages=external",
-    "--sourcemap",
-    "--outfile=dist/server.cjs",
-  ],
-  { stdio: "inherit", cwd: rootDir, env: buildEnv }
-);
+
+// Use esbuild's JS API directly instead of passing node_modules/esbuild/bin/esbuild to node
+// (after postinstall, esbuild/bin/esbuild on Linux is a native ELF executable, not a JS file).
+const esbuild = require("esbuild");
+await esbuild.build({
+  entryPoints: ["server.ts"],
+  bundle: true,
+  platform: "node",
+  format: "cjs",
+  packages: "external",
+  sourcemap: true,
+  outfile: "dist/server.cjs",
+  logLevel: "info",
+});

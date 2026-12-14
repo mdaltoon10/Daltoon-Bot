@@ -111,7 +111,7 @@ async function run() {
     // Stage changes (excluding big temp files if any)
     execSync("git add -A", { stdio: "inherit" });
     try {
-      execSync(`git commit -m "release: v${VERSION} - fix vite createFilter ESM resolution & auto-repair stale build dependencies"`);
+      execSync(`git commit -m "release: v${VERSION} - bundle server with esbuild Node API instead of invoking ELF binary via node"`);
     } catch {
       console.log("No new changes to commit, proceeding...");
     }
@@ -159,16 +159,15 @@ async function run() {
     const payload = {
       tag_name: `v${VERSION}`,
       target_commitish: "main",
-      name: `v${VERSION} - Fix Vite Build Resolution & Auto-Repair Stale Build Packages`,
+      name: `v${VERSION} - Fix Esbuild ELF Binary Execution During Update Build`,
       body: `### Daltoon Bot & Dashboard v${VERSION} Release 🚀
 
 Welcome to the **v${VERSION} release** of Daltoon Bot & Dashboard!
 
 #### 🛠️ Fixes in v${VERSION}:
-- **🔧 Permanent Fix for \`SyntaxError: The requested module 'vite' does not provide an export named 'createFilter'\` During Updates:**
-  - Raised minimum \`vite\` version requirement to \`^6.4.3\` in \`package.json\` so outdated server \`node_modules/vite\` installs are upgraded to match \`@vitejs/plugin-react\`.
-  - Added preflight ESM module & export verification inside \`scripts/build.mjs\` that strips \`NODE_PATH\` interference, cleans shadowed/nested \`vite\` folders and \`.vite-temp\` caches, and automatically reinstalls mismatched \`vite\` / \`@vitejs/plugin-react\` / \`@tailwindcss/vite\` packages when stale server dependencies are detected.
-  - Updated \`daltoon-dashboard\`, \`install.sh\`, and \`/api/system/update\` to pass \`NODE_ENV=development\` and \`--include=dev\` to \`npm install\` so \`devDependencies\` (\`vite\`, \`esbuild\`, \`tailwindcss\`) are never skipped during production updates.`,
+- **🔧 Fix \`SyntaxError: Invalid or unexpected token\` on \`esbuild/bin/esbuild\` During Update Build:**
+  - Updated \`scripts/build.mjs\` to invoke \`esbuild.build()\` directly via the Node JS API rather than passing \`node_modules/esbuild/bin/esbuild\` to \`/usr/bin/node\` (which fails on Linux servers where \`esbuild/bin/esbuild\` is a native ELF executable after postinstall).
+  - Keeps all v5.2.8 Vite ESM preflight checks, auto-repair for stale build dependencies, and long-running Telegram bot polling stability improvements.`,
       draft: false,
       prerelease: false,
     };
