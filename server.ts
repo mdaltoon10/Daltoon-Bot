@@ -172,34 +172,108 @@ function getPm2Command(command: string) {
   return `export PATH=$PATH:/usr/local/bin:/usr/bin:/bin:~/.nvm/versions/node/$(node -v 2>/dev/null)/bin:/root/.nvm/versions/node/$(node -v 2>/dev/null)/bin; pm2 ${command}`;
 }
 
-function startPythonBot() {
+function startPythonBot(forceRecreate = false) {
   const isPM2 =
     process.env.PM2_HOME !== undefined ||
     process.env.pm_id !== undefined ||
     process.env.name === "daltoon-store";
 
   if (isPM2) {
-    console.log("[Bot Manager] Delegating bot management to PM2 daemon...");
     const botPath = path.resolve(process.cwd(), "bot.py");
     const cwdPath = process.cwd();
-    exec("pkill -f 'bot.py' || true", () => {
-      exec(getPm2Command("delete daltoon-bot"), () => {
-        console.log("[Bot Manager] Attempting to start it in PM2 with explicit CWD...");
-        exec(getPm2Command(`start "${botPath}" --name daltoon-bot --interpreter python3 --cwd "${cwdPath}"`), (err2) => {
-          if (err2) {
-            console.error("[Bot Manager] Failed to start daltoon-bot via PM2. Falling back to internal spawn...");
-            spawnInternalBot();
-          } else {
-            console.log("[Bot Manager] daltoon-bot started successfully via PM2.");
-            exec(getPm2Command("save"));
+    exec(getPm2Command("jlist"), (jErr, stdout) => {
+      if (!jErr && !forceRecreate) {
+        try {
+          const list = JSON.parse(stdout || "[]");
+          const existing = Array.isArray(list) ? list.find((p: any) => p.name === "daltoon-bot") : null;
+          if (existing && existing.pm2_env) {
+            const st = existing.pm2_env.status;
+            const sameCwd = existing.pm2_env.pm_cwd === cwdPath;
+            const sameScript = existing.pm2_env.pm_exec_path === botPath;
+            if (st === "online" && sameCwd && sameScript) {
+              console.log("[Bot Manager] daltoon-bot is already online in PM2.");
+              return;
+            }
+            if (sameCwd && sameScript) {
+              console.log(`[Bot Manager] daltoon-bot PM2 status is '${st}', restarting cleanly...`);
+              exec(getPm2Command("restart daltoon-bot --update-env"), (rErr) => {
+                if (rErr) {
+                  startPythonBot(true);
+                } else {
+                  exec(getPm2Command("save"));
+                }
+              });
+              return;
+            }
           }
+        } catch {}
+      }
+
+      console.log("[Bot Manager] Registering daltoon-bot in PM2 with explicit CWD...");
+      exec("pkill -f '[p]ython.*bot\\.py' || true", () => {
+        exec(getPm2Command("delete daltoon-bot"), () => {
+          exec(getPm2Command(`start "${botPath}" --name daltoon-bot --interpreter python3 --cwd "${cwdPath}" --max-memory-restart 350M`), (err2) => {
+            if (err2) {
+              console.error("[Bot Manager] Failed to start daltoon-bot via PM2. Falling back to internal spawn...");
+              spawnInternalBot();
+            } else {
+              console.log("[Bot Manager] daltoon-bot started successfully via PM2.");
+              exec(getPm2Command("save"));
+            }
+          });
         });
       });
     });
     return;
   }
-  
+
   spawnInternalBot();
+}
+
+let isCheckingBotHealth = false;
+function ensurePythonBotHealthy() {
+  if (isCheckingBotHealth) return;
+  if (process.env.APPLET_ID || process.env.K_SERVICE) return;
+  isCheckingBotHealth = true;
+  try {
+    const db = readSqliteDb();
+    const settings = getSystemSettings(db);
+    const token = (settings.botToken || "").trim();
+    if (!token || token === "DUMMY_TOKEN") {
+      isCheckingBotHealth = false;
+      return;
+    }
+
+    const isPM2 =
+      process.env.PM2_HOME !== undefined ||
+      process.env.pm_id !== undefined ||
+      process.env.name === "daltoon-store";
+
+    if (isPM2) {
+      exec(getPm2Command("jlist"), (err, stdout) => {
+        try {
+          if (err) return;
+          const list = JSON.parse(stdout || "[]");
+          const botProc = Array.isArray(list) ? list.find((p: any) => p.name === "daltoon-bot") : null;
+          if (!botProc || botProc.pm2_env?.status === "stopped" || botProc.pm2_env?.status === "errored") {
+            console.warn(`[Bot Watchdog] daltoon-bot status is '${botProc?.pm2_env?.status || "missing"}'. Recovering via PM2...`);
+            startPythonBot(false);
+          }
+        } catch {}
+        finally {
+          isCheckingBotHealth = false;
+        }
+      });
+    } else {
+      if (!botProcess || botProcess.killed) {
+        console.warn("[Bot Watchdog] Internal Python bot process not running. Restarting...");
+        spawnInternalBot();
+      }
+      isCheckingBotHealth = false;
+    }
+  } catch {
+    isCheckingBotHealth = false;
+  }
 }
 
 function spawnInternalBot() {
@@ -11624,9 +11698,9 @@ app.post("/api/system/update", async (req, res) => {
         
         let gitResult = { success: false, stdout: "", stderr: "" };
         if (isGit) {
-          // Fetch main & tags, then reset to origin/main or target tag
+          // Fetch main & tags, then reset to origin/main or target tag while preserving runtime data
           const targetRef = targetTag && targetTag !== "main" ? targetTag : "origin/main";
-          const gitCmd = `git fetch origin --tags --force && git fetch origin main --force && (git reset --hard ${targetRef} || git reset --hard origin/main || (test -n "${targetTag}" && git reset --hard ${targetTag})) && git clean -fd`;
+          const gitCmd = `git fetch origin --tags --force && git fetch origin main --force && (git reset --hard ${targetRef} || git reset --hard origin/main || (test -n "${targetTag}" && git reset --hard ${targetTag})) && git clean -fd -e receipts -e uploads -e 'Daltoon_Bot*' -e '.env*' -e data.db -e database.json -e db.json -e bot.pid -e node-compile-cache -e dist -e '*.log'`;
           gitResult = await runCommandAsync(gitCmd);
           writeLog(`Git output:\n${gitResult.stdout}\n${gitResult.stderr}`);
         }
@@ -11652,27 +11726,29 @@ app.post("/api/system/update", async (req, res) => {
         }
         
         writeLog(`[Step 2/5] Installing dependencies...`);
-        const npmInstallResult = await runCommandAsync("npm install");
+        const npmInstallResult = await runCommandAsync("npm install --ignore-scripts=false --no-audit --no-fund || npm install --no-audit --no-fund");
         writeLog(`npm install output:\n${npmInstallResult.stdout}\n${npmInstallResult.stderr}`);
+        await runCommandAsync("chmod -R +x node_modules/.bin node_modules/@esbuild node_modules/esbuild node_modules/vite/bin 2>/dev/null || true");
 
         writeLog(`[Step 3/5] Building project...`);
         if (!npmInstallResult.success) {
           writeLog(`WARNING: npm install reported a failure. Continuing anyway - the build below will tell us if the installed dependencies are usable.`);
         }
-        await runCommandAsync("rm -rf dist");
+        const distBackupDir = path.join(os.tmpdir(), `daltoon_dist_bak_${Date.now()}`);
+        await runCommandAsync(`if [ -d dist ]; then cp -a dist "${distBackupDir}" 2>/dev/null || true; fi`);
         const buildResult = await runCommandAsync(`npm run build`);
         writeLog(`Build output:\n${buildResult.stdout}\n${buildResult.stderr}`);
 
-        // CRITICAL OUTAGE GUARD: if the new code failed to build, do NOT restart PM2 and do NOT exit.
-        // The currently running process keeps serving the old (working) bundle in memory, so an
-        // auto-update can never take the panel down by shipping a broken build.
+        // CRITICAL OUTAGE GUARD: if the new code failed to build, restore previous dist/ and keep running.
         const distServerCjs = path.join(process.cwd(), "dist", "server.cjs");
         const buildOk = buildResult.success && fs.existsSync(distServerCjs);
         if (!buildOk) {
-          writeLog(`=== Auto-Update FAILED: the new build did not complete successfully. Keeping the current running version online to avoid an outage. Fix the build errors manually, then run the update again. ===`);
+          await runCommandAsync(`if [ -d "${distBackupDir}" ]; then rm -rf dist 2>/dev/null || true; mv "${distBackupDir}" dist 2>/dev/null || cp -a "${distBackupDir}" dist 2>/dev/null || true; rm -rf "${distBackupDir}" 2>/dev/null || true; fi`);
+          writeLog(`=== Auto-Update FAILED: the new build did not complete successfully. Restored previous dist/ and kept the current running version online to avoid an outage. ===`);
           writeLog(`Build success: ${buildResult.success} | dist/server.cjs exists: ${fs.existsSync(distServerCjs)}`);
           return;
         }
+        await runCommandAsync(`rm -rf "${distBackupDir}" 2>/dev/null || true`);
 
         // Step 4: Make files executable and update python packages
         writeLog(`[Step 4/5] Updating executable permissions and Python dependencies...`);
@@ -11689,7 +11765,7 @@ app.post("/api/system/update", async (req, res) => {
         // Step 5: Restart daltoon-bot cleanly and trigger detached PM2 reload for daltoon-store
         writeLog(`[Step 5/5] Finishing update and restarting PM2 processes...`);
         const cwd = process.cwd();
-        const botRestartCmd = `export PATH=$PATH:/usr/local/bin:/usr/bin:/bin:~/.nvm/versions/node/$(node -v 2>/dev/null)/bin; (pm2 describe daltoon-bot >/dev/null 2>&1 && pm2 restart daltoon-bot --update-env) || (test -f "${cwd}/bot.py" && pm2 start "${cwd}/bot.py" --name "daltoon-bot" --interpreter python3 --cwd "${cwd}") || true`;
+        const botRestartCmd = `export PATH=$PATH:/usr/local/bin:/usr/bin:/bin:~/.nvm/versions/node/$(node -v 2>/dev/null)/bin; (pm2 describe daltoon-bot >/dev/null 2>&1 && pm2 restart daltoon-bot --update-env) || (test -f "${cwd}/bot.py" && pm2 start "${cwd}/bot.py" --name "daltoon-bot" --interpreter python3 --cwd "${cwd}" --max-memory-restart 350M) || true`;
         const botRestartResult = await runCommandAsync(botRestartCmd);
         writeLog(`Bot restart output:\n${botRestartResult.stdout}\n${botRestartResult.stderr}`);
 
@@ -12991,6 +13067,9 @@ async function startServer() {
   // Start background cron job for auto backup check every minute
   setInterval(checkAutoBackup, 60 * 1000);
   setTimeout(checkAutoBackup, 5000); // Check once shortly after startup
+
+  // Ensure Python bot stays online across days (recovers if PM2 stopped/errored)
+  setInterval(ensurePythonBotHealthy, 2 * 60 * 1000);
 
   const isProduction = process.env.NODE_ENV === "production" || process.argv[1].includes('server.cjs');
 

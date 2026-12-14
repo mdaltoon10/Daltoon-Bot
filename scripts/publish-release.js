@@ -111,7 +111,7 @@ async function run() {
     // Stage changes (excluding big temp files if any)
     execSync("git add -A", { stdio: "inherit" });
     try {
-      execSync(`git commit -m "release: v${VERSION} - fix SSL SNI hostname matching & certificate issuance reliability"`);
+      execSync(`git commit -m "release: v${VERSION} - fix vite Permission denied on update & multi-day bot polling reliability"`);
     } catch {
       console.log("No new changes to commit, proceeding...");
     }
@@ -144,7 +144,7 @@ async function run() {
     try { fs.unlinkSync(`./${arm64Tar}`); } catch {}
 
     // Exclude unneeded directories and files to keep package size minimal and clean
-    execSync(`tar -czf ${amd64Tar} --exclude=node_modules --exclude=.git --exclude=.github --exclude=dist/server.cjs.map --exclude=*.tar.gz --exclude=scripts/ . || true`, { stdio: "inherit" });
+    execSync(`tar -czf ${amd64Tar} --exclude=node_modules --exclude=.git --exclude=.github --exclude=dist/server.cjs.map --exclude=*.tar.gz --exclude=scripts/publish-release.js . || true`, { stdio: "inherit" });
     execSync(`cp ${amd64Tar} ${arm64Tar}`, { stdio: "inherit" });
     console.log("✅ Release archives packaged successfully.");
   } catch (err) {
@@ -159,20 +159,19 @@ async function run() {
     const payload = {
       tag_name: `v${VERSION}`,
       target_commitish: "main",
-      name: `v${VERSION} - Fix SSL SNI Hostname Matching & Certificate Issuance`,
+      name: `v${VERSION} - Fix Update Build Permissions & Long-Running Bot Stability`,
       body: `### Daltoon Bot & Dashboard v${VERSION} Release 🚀
 
 Welcome to the **v${VERSION} release** of Daltoon Bot & Dashboard!
 
-#### 🔒 Major SSL & HTTPS Fixes in v${VERSION}:
-- **🌐 Fix \`NET::ERR_CERT_COMMON_NAME_INVALID\` on Custom Domains (SNI Matching):**
-  - Updated HTTPS \`SNICallback\` and certificate resolver in \`server.ts\` using \`X509Certificate.checkHost\` / \`checkIP\` so the panel always serves the exact certificate covering the requested hostname (preferring CA-signed certs over self-signed fallback or stale IP certificates).
-  - Automatically clears cached TLS contexts upon SSL verification/settings updates and generates SAN-enabled \`/tmp/self.cert\` fallback when configured with a domain.
-  - Updated \`sslEnforcer\` middleware and \`getSystemSettings\` so domain certificates are prioritized over raw IP directories in \`/root/cert\`.
-- **🛠️ Hardened SSL Issuance in \`daltoon-dashboard\` & \`install.sh\`:**
-  - Normalized domain inputs (stripping \`https://\`, paths, and \`:port\`) and fixed the top-level \`local\` keyword syntax error in \`install.sh\`.
-  - Tracked ACME vs Certbot vs self-signed issuance separately so stale \`~/.acme.sh\` files never overwrite a newly issued Certbot certificate.
-  - Added \`-config\` SAN fallback for older OpenSSL versions when \`-addext\` is unsupported, plus explicit \`Subject / Issuer / SAN\` inspection in \`daltoon-dashboard\` SSL option 4 (reading both SQLite and JSON databases).`,
+#### 🛠️ Fixes & Stability Improvements in v${VERSION}:
+- **🔧 Permanent Fix for \`vite: Permission denied\` During Project Updates:**
+  - Added \`scripts/build.mjs\` to automatically restore executable permissions across \`node_modules/.bin\`, \`vite\`, and \`@esbuild\`, rebuild blocked native/binary tools (\`esbuild\`, \`better-sqlite3\`, \`sqlite3\`) when npm \`allow-scripts\` skips postinstall, and run Vite/Esbuild directly via Node without relying on shell shims.
+  - Updated \`daltoon-dashboard\`, \`install.sh\`, and \`/api/system/update\` to back up \`dist/\` prior to building (restoring automatically on build errors to prevent downtime) and preserve \`receipts/\`, \`uploads/\`, and database files during \`git clean\`.
+- **🤖 Long-Running Telegram Bot Stability & Self-Healing Watchdog:**
+  - Increased \`bot.py\` TeleBot worker pool from default 2 threads to 20 threads with bounded \`CONNECT_TIMEOUT\`, \`READ_TIMEOUT\`, and 5-minute \`SESSION_TIME_TO_LIVE\` so half-open sockets or slow panels never deadlock the bot after days of uptime.
+  - Added thread-safe X-UI HTTP session locking with 30-minute session recycling, bounded log rotation, and a self-healing polling watchdog that detects stalled \`getUpdates\` cycles or stopped worker threads and triggers clean PM2 recovery.
+  - Hardened \`server.ts\` \`startPythonBot\` PM2 supervision (preventing unanchored \`pkill -f\` self-termination and adding a 2-minute liveness recovery check) plus \`--max-memory-restart 350M\` for \`daltoon-bot\`.`,
       draft: false,
       prerelease: false,
     };

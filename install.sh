@@ -339,7 +339,8 @@ for (const f of legacyFiles) {
 
 # 5. Install Node-modules and Build project
 echo -e "${GREEN}[4/6] Installing dependencies...${NC}"
-npm install
+npm install --ignore-scripts=false --no-audit --no-fund || npm install --no-audit --no-fund
+chmod -R +x node_modules/.bin node_modules/@esbuild node_modules/esbuild node_modules/vite/bin 2>/dev/null || true
 
 echo -e "${GREEN}[5/6] Building frontend & server targets...${NC}"
 npm run build
@@ -953,7 +954,7 @@ elif [ -f "$INSTALL_DIR/server.ts" ]; then
 fi
 
 if [ -f "$INSTALL_DIR/bot.py" ]; then
-    pm2 start "$INSTALL_DIR/bot.py" --name "daltoon-bot" --interpreter python3 --cwd "$INSTALL_DIR"
+    pm2 start "$INSTALL_DIR/bot.py" --name "daltoon-bot" --interpreter python3 --cwd "$INSTALL_DIR" --max-memory-restart 350M || pm2 start "$INSTALL_DIR/bot.py" --name "daltoon-bot" --interpreter python3 --cwd "$INSTALL_DIR"
 fi
 
 # Fallback wrapper at /root/daltoon-store to prevent any "Script not found: /root/daltoon-store" errors

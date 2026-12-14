@@ -134,7 +134,7 @@ try {
 
         if [ "$need_recreate" = "true" ]; then
             pm2 delete daltoon-bot >/dev/null 2>&1 || true
-            pm2 start "$target_bot" --name "daltoon-bot" --interpreter python3 --cwd "$INSTALL_DIR" >/dev/null 2>&1 || true
+            pm2 start "$target_bot" --name "daltoon-bot" --interpreter python3 --cwd "$INSTALL_DIR" --max-memory-restart 350M >/dev/null 2>&1 || pm2 start "$target_bot" --name "daltoon-bot" --interpreter python3 --cwd "$INSTALL_DIR" >/dev/null 2>&1 || true
         else
             pm2 restart daltoon-bot --update-env >/dev/null 2>&1 || pm2 restart daltoon-bot >/dev/null 2>&1 || true
         fi
@@ -856,12 +856,16 @@ while true; do
             echo -e "${YELLOW}Updating project from GitHub...${NC}"
             cd "$INSTALL_DIR" || { echo -e "${RED}Directory $INSTALL_DIR not found!${NC}"; read -p "Press enter..."; continue; }
             upd_bak="/tmp/daltoon_cli_backup_$(date +%s)"
+            dist_bak="/tmp/daltoon_dist_backup_$(date +%s)"
             mkdir -p "$upd_bak" /var/backups/daltoon
-            cp -r Daltoon_Bot* database.json db.json .env* uploads receipts data.db "$upd_bak/" 2>/dev/null || true
+            cp -r Daltoon_Bot* database.json db.json .env* uploads receipts data.db bot.pid "$upd_bak/" 2>/dev/null || true
             cp -r Daltoon_Bot* database.json db.json .env* uploads receipts data.db /var/backups/daltoon/ 2>/dev/null || true
+            if [ -d "$INSTALL_DIR/dist" ]; then
+                cp -a "$INSTALL_DIR/dist" "$dist_bak" 2>/dev/null || true
+            fi
             if [ -d ".git" ]; then
                 git config --global --add safe.directory "$INSTALL_DIR" 2>/dev/null || true
-                if ! (git fetch origin --tags --force && git fetch origin main --force && git reset --hard origin/main && git clean -fd); then
+                if ! (git fetch origin --tags --force && git fetch origin main --force && git reset --hard origin/main && git clean -fd -e receipts -e uploads -e 'Daltoon_Bot*' -e '.env*' -e data.db -e database.json -e db.json -e bot.pid -e node-compile-cache -e dist -e '*.log'); then
                     echo -e "${YELLOW}Git pull failed, using tarball fallback...${NC}"
                     rm -rf .git
                     curl -sL https://github.com/mdaltoon10/Daltoon-Bot/archive/refs/heads/main.tar.gz | tar -xz --overwrite --strip-components=1
@@ -871,13 +875,20 @@ while true; do
             fi
             cp -r -f "$upd_bak"/* . 2>/dev/null || true
             rm -rf "$upd_bak"
-            rm -rf "$INSTALL_DIR/dist"
-            if npm install && npm run build && [ -f "$INSTALL_DIR/dist/server.cjs" ]; then
+            (npm install --ignore-scripts=false --no-audit --no-fund || npm install --no-audit --no-fund)
+            chmod -R +x node_modules/.bin node_modules/@esbuild node_modules/esbuild node_modules/vite/bin 2>/dev/null || true
+            if npm run build && [ -f "$INSTALL_DIR/dist/server.cjs" ]; then
+                rm -rf "$dist_bak" 2>/dev/null || true
                 pip3 install -U pyTelegramBotAPI python-dotenv requests deep_translator --break-system-packages 2>/dev/null || pip3 install -U pyTelegramBotAPI python-dotenv requests deep_translator 2>/dev/null || true
                 chmod +x daltoon-dashboard install.sh 2>/dev/null || true
                 start_or_restart_all
                 echo -e "${GREEN}Update finished successfully.${NC}"
             else
+                if [ -d "$dist_bak" ]; then
+                    rm -rf "$INSTALL_DIR/dist" 2>/dev/null || true
+                    mv "$dist_bak" "$INSTALL_DIR/dist" 2>/dev/null || cp -a "$dist_bak" "$INSTALL_DIR/dist" 2>/dev/null || true
+                    rm -rf "$dist_bak" 2>/dev/null || true
+                fi
                 echo -e "${RED}Build failed! Existing running service was NOT replaced to avoid downtime.${NC}"
             fi
             read -p "Press enter to continue..."

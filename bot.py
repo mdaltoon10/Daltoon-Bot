@@ -320,7 +320,13 @@ set_db_path(DB_SQLITE_FILE)
 
 # Initialize the global bot object with placeholder token
 import telebot
-bot = telebot.TeleBot("123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11", parse_mode="HTML")
+try:
+    telebot.apihelper.CONNECT_TIMEOUT = 15
+    telebot.apihelper.READ_TIMEOUT = 45
+    telebot.apihelper.SESSION_TIME_TO_LIVE = 300
+except Exception:
+    pass
+bot = telebot.TeleBot("123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11", parse_mode="HTML", threaded=True, num_threads=20)
 
 # get_sqlite_conn() now imported from bot_db
 
@@ -797,6 +803,11 @@ class ReceiptBotManager:
                         pass
                     try:
                         import requests
+                        try:
+                            if os.path.exists("receipt_debug.log") and os.path.getsize("receipt_debug.log") > 5 * 1024 * 1024:
+                                os.replace("receipt_debug.log", "receipt_debug.log.old")
+                        except Exception:
+                            pass
                         with open("receipt_debug.log", "a") as dbg:
                             dbg.write(f"\n--- TX APPROVE: {tx_id} ---\n")
                         resp = call_local_api("/api/transactions/approve", json_payload={"id": tx_id}, timeout=60)
@@ -927,11 +938,15 @@ class ReceiptBotManager:
                     try:
                         self.r_bot.delete_webhook(drop_pending_updates=True)
                         print(f"[ReceiptBotManager] Polling started for secondary bot @{self.r_bot.get_me().username}")
-                        self.r_bot.polling(none_stop=True, interval=0, timeout=20)
+                        self.r_bot.polling(non_stop=True, interval=0, timeout=20, long_polling_timeout=25)
                     except Exception as ex:
                         if self.stop_event.is_set():
                             break
                         print(f"[ReceiptBotManager Polling Error] {ex}. Retrying in 10 seconds...")
+                        try:
+                            telebot.apihelper.session.close()
+                        except Exception:
+                            pass
                         time.sleep(10)
 
             self.polling_thread = threading.Thread(target=poll_worker, daemon=True)
@@ -1730,8 +1745,11 @@ bot.edit_message_reply_markup = wrapped_edit_message_reply_markup
 
 
 _sessions = {}
+_session_created_at = {}
+_sessions_lock = threading.Lock()
 _session_default = None
 _api_prefix_cache = {}
+_SESSION_TTL_SEC = 1800
 
 def get_api_prefix(base_url, session):
     if not base_url:
@@ -1773,6 +1791,7 @@ def get_api_prefix(base_url, session):
 
 def create_new_xui_session():
     import requests
+    from requests.adapters import HTTPAdapter
     
     class XUISession(requests.Session):
         def __init__(self):
@@ -1789,12 +1808,33 @@ def create_new_xui_session():
             return super().request(method, url, *args, **kwargs)
             
     session = XUISession()
+    adapter = HTTPAdapter(pool_connections=10, pool_maxsize=20)
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
     session.headers.update({
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         "Accept": "application/json, text/plain, */*",
         "Accept-Language": "en-US,en;q=0.9,fa;q=0.8"
     })
     return session
+
+def _get_or_refresh_session(key):
+    now = time.time()
+    with _sessions_lock:
+        existing = _sessions.get(key)
+        created = _session_created_at.get(key, 0)
+        if existing is not None and (now - created) < _SESSION_TTL_SEC:
+            return existing
+        if existing is not None:
+            try:
+                existing.close()
+            except Exception:
+                pass
+            _last_login_times.pop(key, None)
+        fresh = create_new_xui_session()
+        _sessions[key] = fresh
+        _session_created_at[key] = now
+        return fresh
 
 def get_session(server_id=None, base_url=None):
     global _sessions, _session_default
@@ -1818,9 +1858,7 @@ def get_session(server_id=None, base_url=None):
             key = f"url_{base_url}"
             
     if key:
-        if key not in _sessions:
-            _sessions[key] = create_new_xui_session()
-        return _sessions[key]
+        return _get_or_refresh_session(key)
     else:
         try:
             cfg = get_config()
@@ -1830,16 +1868,14 @@ def get_session(server_id=None, base_url=None):
                 active_server = servers[0]
             if active_server:
                 s_id = active_server.get("id")
-                key = f"server_{s_id}"
-                if key not in _sessions:
-                    _sessions[key] = create_new_xui_session()
-                return _sessions[key]
+                return _get_or_refresh_session(f"server_{s_id}")
         except Exception as e:
             print(f"[get_session fallback error] {e}")
             
-        if _session_default is None:
-            _session_default = create_new_xui_session()
-        return _session_default
+        with _sessions_lock:
+            if _session_default is None:
+                _session_default = create_new_xui_session()
+            return _session_default
 
 # Clean SSL Warnings inside Python requests
 try:
@@ -4807,6 +4843,9 @@ def generate_captcha_challenge(user_id):
     Uses Persian word-based math equations or emoji-matching without displaying the target emoji in text.
     Callback data uses generic obfuscated indices to prevent inspection of answers.
     """
+    now_ts = time.time()
+    for k_uid in [k for k, v in list(captcha_sessions.items()) if now_ts - v.get("createdAt", 0) > 3600]:
+        captcha_sessions.pop(k_uid, None)
     token = secrets.token_hex(4)
     mode = random.choice(["math_persian", "emoji_persian"])
     
@@ -13408,13 +13447,23 @@ if __name__ == "__main__":
         try:
             with open(pid_file, "r") as f:
                 old_pid = int(f.read().strip())
-                if old_pid != current_pid:
-                    print(f"[Daltoon Bot] Shutting down older bot process (PID {old_pid}) to prevent 409 dual polling conflict...")
-                    try:
-                        os.kill(old_pid, signal.SIGKILL)
-                        time.sleep(1)
-                    except OSError:
-                        pass
+                if old_pid != current_pid and old_pid > 1:
+                    is_bot_proc = True
+                    proc_cmdline = f"/proc/{old_pid}/cmdline"
+                    if os.path.exists(proc_cmdline):
+                        try:
+                            with open(proc_cmdline, "rb") as pf:
+                                cmd_bytes = pf.read()
+                            is_bot_proc = b"bot.py" in cmd_bytes
+                        except Exception:
+                            is_bot_proc = False
+                    if is_bot_proc:
+                        print(f"[Daltoon Bot] Shutting down older bot process (PID {old_pid}) to prevent 409 dual polling conflict...")
+                        try:
+                            os.kill(old_pid, signal.SIGKILL)
+                            time.sleep(1)
+                        except OSError:
+                            pass
         except Exception as pid_err:
             print(f"[Daltoon Bot PID Lock Error]: {pid_err}")
     try:
@@ -13425,6 +13474,49 @@ if __name__ == "__main__":
 
     read_sqlite_db()
     print("Daltoon Telegram Bot core fully online on JSON synchronization database...")
+
+    # Self-healing polling watchdog: tracks actual getUpdates cycles and exits cleanly
+    # if polling wedges on a half-open socket or deadlocked worker pool so PM2 restarts immediately.
+    _poll_state = {
+        "polling_active": False,
+        "last_activity": time.time(),
+    }
+
+    if hasattr(bot, "retrieve_updates"):
+        _orig_retrieve_updates = bot.retrieve_updates
+        def _monitored_retrieve_updates(*args, **kwargs):
+            _poll_state["last_activity"] = time.time()
+            try:
+                return _orig_retrieve_updates(*args, **kwargs)
+            finally:
+                _poll_state["last_activity"] = time.time()
+        bot.retrieve_updates = _monitored_retrieve_updates
+
+    def _polling_watchdog():
+        while True:
+            time.sleep(60)
+            try:
+                if not _poll_state["polling_active"]:
+                    continue
+                idle_sec = time.time() - _poll_state["last_activity"]
+                if idle_sec > 240:
+                    print(f"[Daltoon Bot Watchdog] Polling stalled for {int(idle_sec)}s (half-open socket / hung thread). Forcing clean exit for PM2 auto-recovery...", flush=True)
+                    try:
+                        bot.stop_polling()
+                    except Exception:
+                        pass
+                    os._exit(1)
+                # Ensure worker pool hasn't died silently
+                wp = getattr(bot, "worker_pool", None)
+                if wp is not None and hasattr(wp, "workers"):
+                    alive_workers = sum(1 for w in wp.workers if w.is_alive())
+                    if alive_workers == 0:
+                        print("[Daltoon Bot Watchdog] All TeleBot worker threads stopped! Exiting for PM2 auto-recovery...", flush=True)
+                        os._exit(1)
+            except Exception as wd_err:
+                print(f"[Daltoon Bot Watchdog Warning] {wd_err}")
+
+    threading.Thread(target=_polling_watchdog, daemon=True).start()
     
     # Flag to ensure startup sync only happens once per clean process start
     startup_sync_complete = False
@@ -13442,6 +13534,7 @@ if __name__ == "__main__":
 
             token = cfg.get("BOT_TOKEN", "").strip()
             if not token or token.upper() == "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11":
+                _poll_state["polling_active"] = False
                 print("[Daltoon Bot] Ready. Waiting for the active bot token to be configured on the web admin panel. Retrying in 10 seconds...")
                 time.sleep(10)
                 continue
@@ -13475,16 +13568,24 @@ if __name__ == "__main__":
                     else:
                         print(f"[Daltoon Bot Setup Error] {setup_err}")
             
-            # Start real-time polling with explicit allowed_updates (including my_chat_member for leave/block events)
+            _poll_state["last_activity"] = time.time()
+            _poll_state["polling_active"] = True
+            # Start real-time polling with explicit allowed_updates and bounded long-polling timeout
             bot.polling(
-                none_stop=True,
+                non_stop=True,
                 interval=0,
-                timeout=30,
+                timeout=20,
+                long_polling_timeout=25,
                 allowed_updates=["message", "edited_message", "callback_query", "my_chat_member", "chat_member", "inline_query", "chat_join_request"]
             )
             
         except Exception as e:
+            _poll_state["polling_active"] = False
             err_str = str(e)
+            try:
+                telebot.apihelper.session.close()
+            except Exception:
+                pass
             if "401" in err_str or "unauthorized" in err_str.lower():
                 print("[Daltoon Bot] Setup pending. The current token in settings is not active. Please update it with a valid token from BotFather via the Web Dashboard.")
                 time.sleep(15)
