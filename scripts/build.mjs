@@ -6,10 +6,24 @@ import { createRequire } from "module";
 const rootDir = process.cwd();
 const require = createRequire(import.meta.url);
 
+// Build child environment without NODE_PATH pollution (prevents resolving global/stale Vite)
+const buildEnv = { ...process.env };
+delete buildEnv.NODE_PATH;
+
+const installEnv = { ...buildEnv, NODE_ENV: "development" };
+
 function safeChmod(targetPath, mode = 0o755) {
   try {
     if (fs.existsSync(targetPath)) {
       fs.chmodSync(targetPath, mode);
+    }
+  } catch {}
+}
+
+function safeRm(targetPath) {
+  try {
+    if (fs.existsSync(targetPath)) {
+      fs.rmSync(targetPath, { recursive: true, force: true });
     }
   } catch {}
 }
@@ -38,35 +52,129 @@ function chmodRecursiveBins(dirPath, depth = 0) {
   } catch {}
 }
 
-// 1. Restore executable permissions on build binaries and CLI scripts
-chmodRecursiveBins(path.join(rootDir, "node_modules", ".bin"));
-chmodRecursiveBins(path.join(rootDir, "node_modules", "vite", "bin"));
-chmodRecursiveBins(path.join(rootDir, "node_modules", "esbuild"));
-chmodRecursiveBins(path.join(rootDir, "node_modules", "@esbuild"));
-safeChmod(path.join(rootDir, "daltoon-dashboard"), 0o755);
-safeChmod(path.join(rootDir, "install.sh"), 0o755);
+function restorePermissions() {
+  chmodRecursiveBins(path.join(rootDir, "node_modules", ".bin"));
+  chmodRecursiveBins(path.join(rootDir, "node_modules", "vite", "bin"));
+  chmodRecursiveBins(path.join(rootDir, "node_modules", "esbuild"));
+  chmodRecursiveBins(path.join(rootDir, "node_modules", "@esbuild"));
+  safeChmod(path.join(rootDir, "daltoon-dashboard"), 0o755);
+  safeChmod(path.join(rootDir, "install.sh"), 0o755);
+}
 
-// 2. Ensure esbuild native binary is installed and executable (guards against npm allow-scripts blocking postinstall)
+function removeShadowedViteDirs() {
+  safeRm(path.join(rootDir, "node_modules", "@vitejs", "plugin-react", "node_modules", "vite"));
+  safeRm(path.join(rootDir, "node_modules", "@tailwindcss", "vite", "node_modules", "vite"));
+  safeRm(path.join(rootDir, "node_modules", ".vite-temp"));
+}
+
+function verifyViteAndPluginsESM() {
+  const probeScript = `
+    import * as viteMod from "vite";
+    if (typeof viteMod.createFilter !== "function" || typeof viteMod.defineConfig !== "function" || typeof viteMod.build !== "function") {
+      throw new Error("vite module is incomplete or outdated (missing createFilter/defineConfig/build)");
+    }
+    const pluginReact = await import("@vitejs/plugin-react");
+    if (typeof pluginReact.default !== "function") {
+      throw new Error("@vitejs/plugin-react default export missing");
+    }
+    const pluginTailwind = await import("@tailwindcss/vite");
+    if (typeof pluginTailwind.default !== "function") {
+      throw new Error("@tailwindcss/vite default export missing");
+    }
+  `;
+  try {
+    execFileSync(process.execPath, ["--input-type=module", "-e", probeScript], {
+      cwd: rootDir,
+      env: buildEnv,
+      stdio: "pipe",
+    });
+    return { ok: true, error: "" };
+  } catch (err) {
+    const stderr = err?.stderr ? String(err.stderr) : err?.message || "ESM verification failed";
+    return { ok: false, error: stderr };
+  }
+}
+
+function repairViteToolchain() {
+  console.warn("[Build] Detected broken or mismatched Vite/plugin installation. Repairing build dependencies...");
+  removeShadowedViteDirs();
+  safeRm(path.join(rootDir, "node_modules", "vite"));
+  safeRm(path.join(rootDir, "node_modules", "@vitejs", "plugin-react"));
+  safeRm(path.join(rootDir, "node_modules", "@tailwindcss", "vite"));
+  safeRm(path.join(rootDir, "node_modules", ".vite"));
+
+  let pkgVite = "^6.4.3";
+  let pkgReactPlugin = "^5.0.4";
+  let pkgTailwindPlugin = "^4.1.14";
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf8"));
+    if (pkg?.devDependencies?.vite) pkgVite = pkg.devDependencies.vite;
+    if (pkg?.dependencies?.["@vitejs/plugin-react"]) pkgReactPlugin = pkg.dependencies["@vitejs/plugin-react"];
+    if (pkg?.dependencies?.["@tailwindcss/vite"]) pkgTailwindPlugin = pkg.dependencies["@tailwindcss/vite"];
+  } catch {}
+
+  try {
+    execSync(
+      `npm install --include=dev --ignore-scripts=false --no-audit --no-fund --no-save "vite@${pkgVite}" "@vitejs/plugin-react@${pkgReactPlugin}" "@tailwindcss/vite@${pkgTailwindPlugin}"`,
+      { stdio: "inherit", cwd: rootDir, env: installEnv }
+    );
+  } catch {
+    execSync("npm install --include=dev --ignore-scripts=false --no-audit --no-fund", {
+      stdio: "inherit",
+      cwd: rootDir,
+      env: installEnv,
+    });
+  }
+
+  removeShadowedViteDirs();
+  restorePermissions();
+}
+
+// 1. Restore executable permissions and remove stale/shadowed Vite caches
+restorePermissions();
+removeShadowedViteDirs();
+
+// 2. Verify Vite + React/Tailwind plugins resolve and export `createFilter` cleanly
+const initialCheck = verifyViteAndPluginsESM();
+if (!initialCheck.ok) {
+  console.warn("[Build] Vite/plugin ESM preflight failed:", initialCheck.error.trim());
+  repairViteToolchain();
+  const retryCheck = verifyViteAndPluginsESM();
+  if (!retryCheck.ok) {
+    console.warn("[Build] Retrying full npm install to repair remaining dependency mismatches...");
+    execSync("npm install --include=dev --ignore-scripts=false --no-audit --no-fund", {
+      stdio: "inherit",
+      cwd: rootDir,
+      env: installEnv,
+    });
+    removeShadowedViteDirs();
+    restorePermissions();
+    const finalCheck = verifyViteAndPluginsESM();
+    if (!finalCheck.ok) {
+      throw new Error(`Vite toolchain verification failed after repair:\n${finalCheck.error}`);
+    }
+  }
+}
+
+// 3. Ensure esbuild native binary is installed and executable (guards against npm allow-scripts blocking postinstall)
 const esbuildInstallScript = path.join(rootDir, "node_modules", "esbuild", "install.js");
 try {
   const esbuildPkg = require("esbuild");
   if (typeof esbuildPkg.buildSync !== "function") {
     throw new Error("esbuild module incomplete");
   }
-  // Quick smoke transform to verify native binary is executable
   esbuildPkg.transformSync("const x = 1;", { loader: "js" });
 } catch {
   if (fs.existsSync(esbuildInstallScript)) {
     console.log("[Build] Re-running esbuild install script...");
     try {
-      execFileSync(process.execPath, [esbuildInstallScript], { stdio: "inherit", cwd: rootDir });
+      execFileSync(process.execPath, [esbuildInstallScript], { stdio: "inherit", cwd: rootDir, env: installEnv });
     } catch {}
-    chmodRecursiveBins(path.join(rootDir, "node_modules", "esbuild"));
-    chmodRecursiveBins(path.join(rootDir, "node_modules", "@esbuild"));
+    restorePermissions();
   }
 }
 
-// 3. Verify native better-sqlite3 binding exists (guards against npm allow-scripts blocking node-gyp)
+// 4. Verify native better-sqlite3 binding exists (guards against npm allow-scripts blocking node-gyp)
 try {
   const Database = require("better-sqlite3");
   const testDb = new Database(":memory:");
@@ -74,15 +182,17 @@ try {
 } catch (sqliteErr) {
   console.warn("[Build] better-sqlite3 native check warning, rebuilding native modules...", sqliteErr?.message || "");
   try {
-    execSync("npm rebuild better-sqlite3 sqlite3 --ignore-scripts=false", { stdio: "inherit", cwd: rootDir });
+    execSync("npm rebuild better-sqlite3 sqlite3 --ignore-scripts=false", {
+      stdio: "inherit",
+      cwd: rootDir,
+      env: installEnv,
+    });
   } catch {}
 }
 
-// 4. Clean dist only after tool verification, and build via Node directly (never relies on .bin shell permissions)
+// 5. Clean dist only after tool verification succeeds, and run Vite/Esbuild directly via Node
 const distDir = path.join(rootDir, "dist");
-try {
-  fs.rmSync(distDir, { recursive: true, force: true });
-} catch {}
+safeRm(distDir);
 
 const viteBin = path.join(rootDir, "node_modules", "vite", "bin", "vite.js");
 const esbuildBin = path.join(rootDir, "node_modules", "esbuild", "bin", "esbuild");
@@ -94,7 +204,7 @@ if (!fs.existsSync(esbuildBin)) {
   throw new Error(`Esbuild CLI not found at ${esbuildBin}. Run npm install first.`);
 }
 
-execFileSync(process.execPath, [viteBin, "build"], { stdio: "inherit", cwd: rootDir });
+execFileSync(process.execPath, [viteBin, "build"], { stdio: "inherit", cwd: rootDir, env: buildEnv });
 execFileSync(
   process.execPath,
   [
@@ -107,5 +217,5 @@ execFileSync(
     "--sourcemap",
     "--outfile=dist/server.cjs",
   ],
-  { stdio: "inherit", cwd: rootDir }
+  { stdio: "inherit", cwd: rootDir, env: buildEnv }
 );

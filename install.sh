@@ -339,7 +339,7 @@ for (const f of legacyFiles) {
 
 # 5. Install Node-modules and Build project
 echo -e "${GREEN}[4/6] Installing dependencies...${NC}"
-npm install --ignore-scripts=false --no-audit --no-fund || npm install --no-audit --no-fund
+NODE_ENV=development npm install --include=dev --ignore-scripts=false --no-audit --no-fund || NODE_ENV=development npm install --include=dev --no-audit --no-fund
 chmod -R +x node_modules/.bin node_modules/@esbuild node_modules/esbuild node_modules/vite/bin 2>/dev/null || true
 
 echo -e "${GREEN}[5/6] Building frontend & server targets...${NC}"

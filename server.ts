@@ -11726,7 +11726,7 @@ app.post("/api/system/update", async (req, res) => {
         }
         
         writeLog(`[Step 2/5] Installing dependencies...`);
-        const npmInstallResult = await runCommandAsync("npm install --ignore-scripts=false --no-audit --no-fund || npm install --no-audit --no-fund");
+        const npmInstallResult = await runCommandAsync("NODE_ENV=development npm install --include=dev --ignore-scripts=false --no-audit --no-fund || NODE_ENV=development npm install --include=dev --no-audit --no-fund");
         writeLog(`npm install output:\n${npmInstallResult.stdout}\n${npmInstallResult.stderr}`);
         await runCommandAsync("chmod -R +x node_modules/.bin node_modules/@esbuild node_modules/esbuild node_modules/vite/bin 2>/dev/null || true");
 

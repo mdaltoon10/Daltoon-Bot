@@ -111,7 +111,7 @@ async function run() {
     // Stage changes (excluding big temp files if any)
     execSync("git add -A", { stdio: "inherit" });
     try {
-      execSync(`git commit -m "release: v${VERSION} - fix vite Permission denied on update & multi-day bot polling reliability"`);
+      execSync(`git commit -m "release: v${VERSION} - fix vite createFilter ESM resolution & auto-repair stale build dependencies"`);
     } catch {
       console.log("No new changes to commit, proceeding...");
     }
@@ -159,19 +159,16 @@ async function run() {
     const payload = {
       tag_name: `v${VERSION}`,
       target_commitish: "main",
-      name: `v${VERSION} - Fix Update Build Permissions & Long-Running Bot Stability`,
+      name: `v${VERSION} - Fix Vite Build Resolution & Auto-Repair Stale Build Packages`,
       body: `### Daltoon Bot & Dashboard v${VERSION} Release 🚀
 
 Welcome to the **v${VERSION} release** of Daltoon Bot & Dashboard!
 
-#### 🛠️ Fixes & Stability Improvements in v${VERSION}:
-- **🔧 Permanent Fix for \`vite: Permission denied\` During Project Updates:**
-  - Added \`scripts/build.mjs\` to automatically restore executable permissions across \`node_modules/.bin\`, \`vite\`, and \`@esbuild\`, rebuild blocked native/binary tools (\`esbuild\`, \`better-sqlite3\`, \`sqlite3\`) when npm \`allow-scripts\` skips postinstall, and run Vite/Esbuild directly via Node without relying on shell shims.
-  - Updated \`daltoon-dashboard\`, \`install.sh\`, and \`/api/system/update\` to back up \`dist/\` prior to building (restoring automatically on build errors to prevent downtime) and preserve \`receipts/\`, \`uploads/\`, and database files during \`git clean\`.
-- **🤖 Long-Running Telegram Bot Stability & Self-Healing Watchdog:**
-  - Increased \`bot.py\` TeleBot worker pool from default 2 threads to 20 threads with bounded \`CONNECT_TIMEOUT\`, \`READ_TIMEOUT\`, and 5-minute \`SESSION_TIME_TO_LIVE\` so half-open sockets or slow panels never deadlock the bot after days of uptime.
-  - Added thread-safe X-UI HTTP session locking with 30-minute session recycling, bounded log rotation, and a self-healing polling watchdog that detects stalled \`getUpdates\` cycles or stopped worker threads and triggers clean PM2 recovery.
-  - Hardened \`server.ts\` \`startPythonBot\` PM2 supervision (preventing unanchored \`pkill -f\` self-termination and adding a 2-minute liveness recovery check) plus \`--max-memory-restart 350M\` for \`daltoon-bot\`.`,
+#### 🛠️ Fixes in v${VERSION}:
+- **🔧 Permanent Fix for \`SyntaxError: The requested module 'vite' does not provide an export named 'createFilter'\` During Updates:**
+  - Raised minimum \`vite\` version requirement to \`^6.4.3\` in \`package.json\` so outdated server \`node_modules/vite\` installs are upgraded to match \`@vitejs/plugin-react\`.
+  - Added preflight ESM module & export verification inside \`scripts/build.mjs\` that strips \`NODE_PATH\` interference, cleans shadowed/nested \`vite\` folders and \`.vite-temp\` caches, and automatically reinstalls mismatched \`vite\` / \`@vitejs/plugin-react\` / \`@tailwindcss/vite\` packages when stale server dependencies are detected.
+  - Updated \`daltoon-dashboard\`, \`install.sh\`, and \`/api/system/update\` to pass \`NODE_ENV=development\` and \`--include=dev\` to \`npm install\` so \`devDependencies\` (\`vite\`, \`esbuild\`, \`tailwindcss\`) are never skipped during production updates.`,
       draft: false,
       prerelease: false,
     };
