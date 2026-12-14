@@ -5,9 +5,6 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
     <title>دالتون بات - پنل مدیریت</title>
     
-    <!-- Telegram WebApp SDK -->
-    <script src="https://telegram.org/js/telegram-web-app.js"></script>
-    
     <!-- PWA Manifest & App Icons -->
     <link rel="manifest" href="/manifest.json" />
     <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
@@ -61,6 +58,23 @@
             window.location.hash.indexOf('tgWebAppData') !== -1 ||
             Boolean(window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.initData)
           );
+
+          // Load Telegram WebApp SDK asynchronously ONLY inside Mini App context so filtered/slow telegram.org never blocks dashboard or Android PWA boot
+          if (isMiniApp && !(window.Telegram && window.Telegram.WebApp)) {
+            var tgScript = document.createElement('script');
+            tgScript.src = 'https://telegram.org/js/telegram-web-app.js';
+            tgScript.async = true;
+            tgScript.onload = function() {
+              try {
+                if (window.Telegram && window.Telegram.WebApp) {
+                  window.Telegram.WebApp.ready();
+                  window.Telegram.WebApp.expand();
+                }
+                window.dispatchEvent(new Event('daltoon-tg-sdk-ready'));
+              } catch (e) {}
+            };
+            document.head.appendChild(tgScript);
+          }
 
           var splashContainer = document.getElementById("initial-splash");
           var imgEl = document.getElementById("splash-logo-img");
@@ -178,14 +192,6 @@
     <script>
       if ('serviceWorker' in navigator && !window.location.hostname.includes('ais-dev') && !window.location.hostname.includes('ais-pre') && !window.location.hostname.includes('run.app')) {
         window.addEventListener('load', () => {
-          const hadController = Boolean(navigator.serviceWorker.controller);
-          let refreshing = false;
-          navigator.serviceWorker.addEventListener('controllerchange', () => {
-            if (hadController && !refreshing) {
-              refreshing = true;
-              window.location.reload();
-            }
-          });
           navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).then((reg) => {
             reg.update().catch(() => {});
             console.log('[PWA] ServiceWorker registered successfully:', reg.scope);

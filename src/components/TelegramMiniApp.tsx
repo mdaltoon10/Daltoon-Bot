@@ -867,43 +867,78 @@ export const TelegramMiniApp: React.FC<TelegramMiniAppProps> = ({ onBack }) => {
     if (initEl) {
       initEl.remove();
     }
-    let detectedUser: any = null;
+    const resolveTelegramUser = () => {
+      let userObj: any = null;
+      if (typeof window !== "undefined") {
+        if (window.Telegram?.WebApp) {
+          const wa = window.Telegram.WebApp;
+          wa.ready();
+          wa.expand();
+          if (wa.initDataUnsafe?.user) {
+            userObj = wa.initDataUnsafe.user;
+          }
+        }
 
-    if (typeof window !== "undefined") {
-      if (window.Telegram?.WebApp) {
-        const wa = window.Telegram.WebApp;
-        wa.ready();
-        wa.expand();
-        if (wa.initDataUnsafe?.user) {
-          detectedUser = wa.initDataUnsafe.user;
+        // Fallback: parse tgWebAppData directly from hash/search if external telegram.org script is slow/blocked
+        if (!userObj) {
+          try {
+            const hashStr = window.location.hash.startsWith("#") ? window.location.hash.slice(1) : window.location.hash;
+            const hashParams = new URLSearchParams(hashStr);
+            const searchParams = new URLSearchParams(window.location.search);
+            const rawTgData = hashParams.get("tgWebAppData") || searchParams.get("tgWebAppData");
+            if (rawTgData) {
+              const innerParams = new URLSearchParams(rawTgData);
+              const rawUser = innerParams.get("user");
+              if (rawUser) {
+                const parsedUser = JSON.parse(rawUser);
+                if (parsedUser && parsedUser.id) {
+                  userObj = parsedUser;
+                }
+              }
+            }
+          } catch {}
+        }
+
+        // Check URL search params for fallback
+        const urlParams = new URLSearchParams(window.location.search);
+        const tgIdParam = urlParams.get("tg_id") || urlParams.get("userId");
+        if (tgIdParam && !userObj) {
+          userObj = {
+            id: Number(tgIdParam),
+            username: urlParams.get("username") || `user_${tgIdParam}`,
+            first_name: urlParams.get("first_name") || "کاربر",
+            last_name: urlParams.get("last_name") || "",
+          };
+        }
+
+        if (!userObj) {
+          // Fallback for direct browser testing
+          userObj = {
+            id: 100001,
+            username: "daltoon_guest",
+            first_name: "کاربر",
+            last_name: "مهمان",
+          };
         }
       }
+      return userObj;
+    };
 
-      // Check URL search params for fallback
-      const urlParams = new URLSearchParams(window.location.search);
-      const tgIdParam = urlParams.get("tg_id") || urlParams.get("userId");
-      if (tgIdParam && !detectedUser) {
-        detectedUser = {
-          id: Number(tgIdParam),
-          username: urlParams.get("username") || `user_${tgIdParam}`,
-          first_name: urlParams.get("first_name") || "کاربر",
-          last_name: urlParams.get("last_name") || "",
-        };
-      }
-
-      if (!detectedUser) {
-        // Fallback for direct browser testing
-        detectedUser = {
-          id: 100001,
-          username: "daltoon_guest",
-          first_name: "کاربر",
-          last_name: "مهمان",
-        };
-      }
-    }
-
+    const detectedUser = resolveTelegramUser();
     setTgUser(detectedUser);
     fetchMiniAppData(detectedUser);
+
+    const onSdkReady = () => {
+      const sdkUser = window.Telegram?.WebApp?.initDataUnsafe?.user;
+      if (sdkUser && (!detectedUser || detectedUser.id === 100001)) {
+        setTgUser(sdkUser);
+        fetchMiniAppData(sdkUser);
+      }
+    };
+    window.addEventListener("daltoon-tg-sdk-ready", onSdkReady);
+    return () => {
+      window.removeEventListener("daltoon-tg-sdk-ready", onSdkReady);
+    };
   }, []);
 
   // Safe network fetch helper to prevent "Unexpected end of JSON input" and unhandled 500s

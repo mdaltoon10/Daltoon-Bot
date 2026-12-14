@@ -1,4 +1,4 @@
-const CACHE_NAME = 'daltoon-pwa-v5';
+const CACHE_NAME = 'daltoon-pwa-v6';
 const STATIC_ICON_ASSETS = [
   '/manifest.json',
   '/icon-192.png',

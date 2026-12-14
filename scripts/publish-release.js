@@ -111,7 +111,7 @@ async function run() {
     // Stage changes (excluding big temp files if any)
     execSync("git add -A", { stdio: "inherit" });
     try {
-      execSync(`git commit -m "release: v${VERSION} - bundle server with esbuild Node API instead of invoking ELF binary via node"`);
+      execSync(`git commit -m "release: v${VERSION} - remove render-blocking telegram-web-app.js from head so dashboard/PWA never hangs on splash"`);
     } catch {
       console.log("No new changes to commit, proceeding...");
     }
@@ -159,15 +159,16 @@ async function run() {
     const payload = {
       tag_name: `v${VERSION}`,
       target_commitish: "main",
-      name: `v${VERSION} - Fix Esbuild ELF Binary Execution During Update Build`,
+      name: `v${VERSION} - Fix Dashboard & Android PWA Stuck on Launch Splash Screen`,
       body: `### Daltoon Bot & Dashboard v${VERSION} Release 🚀
 
 Welcome to the **v${VERSION} release** of Daltoon Bot & Dashboard!
 
 #### 🛠️ Fixes in v${VERSION}:
-- **🔧 Fix \`SyntaxError: Invalid or unexpected token\` on \`esbuild/bin/esbuild\` During Update Build:**
-  - Updated \`scripts/build.mjs\` to invoke \`esbuild.build()\` directly via the Node JS API rather than passing \`node_modules/esbuild/bin/esbuild\` to \`/usr/bin/node\` (which fails on Linux servers where \`esbuild/bin/esbuild\` is a native ELF executable after postinstall).
-  - Keeps all v5.2.8 Vite ESM preflight checks, auto-repair for stale build dependencies, and long-running Telegram bot polling stability improvements.`,
+- **🚀 Fix Dashboard / Android Chrome PWA Stuck on Splash Screen:**
+  - Removed the synchronous, render-blocking \`<script src="https://telegram.org/js/telegram-web-app.js">\` from \`index.html\` \`<head>\` (which froze HTML parsing and kept Android Chrome PWA stuck on the splash logo whenever \`telegram.org\` was slow, filtered, or throttled).
+  - Loaded \`telegram-web-app.js\` asynchronously only inside Telegram Mini App contexts, with direct \`tgWebAppData\` URL parsing fallback in \`TelegramMiniApp.tsx\`.
+  - Bumped PWA Service Worker cache (\`daltoon-pwa-v6\`) and removed forced \`controllerchange\` reload loops on startup.`,
       draft: false,
       prerelease: false,
     };
