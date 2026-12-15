@@ -111,7 +111,7 @@ async function run() {
     // Stage changes (excluding big temp files if any)
     execSync("git add -A", { stdio: "inherit" });
     try {
-      execSync(`git commit -m "release: v${VERSION} - remove render-blocking telegram-web-app.js from head so dashboard/PWA never hangs on splash"`);
+      execSync(`git commit -m "release: v${VERSION} - bypass vite.config.ts temp bundling via programmatic Vite build API"`);
     } catch {
       console.log("No new changes to commit, proceeding...");
     }
@@ -159,16 +159,16 @@ async function run() {
     const payload = {
       tag_name: `v${VERSION}`,
       target_commitish: "main",
-      name: `v${VERSION} - Fix Dashboard & Android PWA Stuck on Launch Splash Screen`,
+      name: `v${VERSION} - Fix Node 20 vite.config.ts Bundling SyntaxError on Update`,
       body: `### Daltoon Bot & Dashboard v${VERSION} Release 🚀
 
 Welcome to the **v${VERSION} release** of Daltoon Bot & Dashboard!
 
 #### 🛠️ Fixes in v${VERSION}:
-- **🚀 Fix Dashboard / Android Chrome PWA Stuck on Splash Screen:**
-  - Removed the synchronous, render-blocking \`<script src="https://telegram.org/js/telegram-web-app.js">\` from \`index.html\` \`<head>\` (which froze HTML parsing and kept Android Chrome PWA stuck on the splash logo whenever \`telegram.org\` was slow, filtered, or throttled).
-  - Loaded \`telegram-web-app.js\` asynchronously only inside Telegram Mini App contexts, with direct \`tgWebAppData\` URL parsing fallback in \`TelegramMiniApp.tsx\`.
-  - Bumped PWA Service Worker cache (\`daltoon-pwa-v6\`) and removed forced \`controllerchange\` reload loops on startup.`,
+- **🔧 Fix \`failed to load config from vite.config.ts: SyntaxError: missing ) after argument list\` on Node 20:**
+  - Updated \`scripts/build.mjs\` to invoke Vite's programmatic \`build({ configFile: false, ... })\` JS API directly instead of spawning \`vite.js\` to bundle \`vite.config.ts\` into \`.vite-temp/*.mjs\`, eliminating temporary config compilation failures on Node 20.
+  - Updated \`vite.config.ts\` to resolve paths via standard \`import.meta.url\` instead of \`__dirname\`.
+  - Added automatic toolchain repair & retry fallback around the programmatic Vite build.`,
       draft: false,
       prerelease: false,
     };

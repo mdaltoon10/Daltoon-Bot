@@ -77,10 +77,12 @@ function verifyViteAndPluginsESM() {
     if (typeof pluginReact.default !== "function") {
       throw new Error("@vitejs/plugin-react default export missing");
     }
+    pluginReact.default();
     const pluginTailwind = await import("@tailwindcss/vite");
     if (typeof pluginTailwind.default !== "function") {
       throw new Error("@tailwindcss/vite default export missing");
     }
+    pluginTailwind.default();
   `;
   try {
     execFileSync(process.execPath, ["--input-type=module", "-e", probeScript], {
@@ -134,7 +136,7 @@ function repairViteToolchain() {
 restorePermissions();
 removeShadowedViteDirs();
 
-// 2. Verify Vite + React/Tailwind plugins resolve and export `createFilter` cleanly
+// 2. Verify Vite + React/Tailwind plugins resolve and initialize cleanly
 const initialCheck = verifyViteAndPluginsESM();
 if (!initialCheck.ok) {
   console.warn("[Build] Vite/plugin ESM preflight failed:", initialCheck.error.trim());
@@ -190,20 +192,46 @@ try {
   } catch {}
 }
 
-// 5. Clean dist only after tool verification succeeds, and run Vite/Esbuild directly via Node
+// 5. Clean dist and run Vite + Esbuild directly via Node JS APIs
+// (Bypasses vite.config.ts esbuild temp-file bundling AND ELF bin/esbuild execution issues)
 const distDir = path.join(rootDir, "dist");
 safeRm(distDir);
 
-const viteBin = path.join(rootDir, "node_modules", "vite", "bin", "vite.js");
+let appVersion = "5.2.11";
+try {
+  const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf8"));
+  if (pkg?.version) appVersion = String(pkg.version);
+} catch {}
 
-if (!fs.existsSync(viteBin)) {
-  throw new Error(`Vite CLI not found at ${viteBin}. Run npm install first.`);
+async function runViteBuild() {
+  const { build: viteBuild } = await import("vite");
+  const { default: react } = await import("@vitejs/plugin-react");
+  const { default: tailwindcss } = await import("@tailwindcss/vite");
+
+  await viteBuild({
+    configFile: false,
+    root: rootDir,
+    define: {
+      __APP_VERSION__: JSON.stringify(appVersion),
+    },
+    plugins: [react(), tailwindcss()],
+    resolve: {
+      alias: {
+        "@": path.resolve(rootDir, "src"),
+      },
+    },
+  });
 }
 
-execFileSync(process.execPath, [viteBin, "build"], { stdio: "inherit", cwd: rootDir, env: buildEnv });
+try {
+  await runViteBuild();
+} catch (viteErr) {
+  console.warn("[Build] Vite programmatic build failed, repairing toolchain and retrying...", viteErr?.message || viteErr);
+  repairViteToolchain();
+  safeRm(distDir);
+  await runViteBuild();
+}
 
-// Use esbuild's JS API directly instead of passing node_modules/esbuild/bin/esbuild to node
-// (after postinstall, esbuild/bin/esbuild on Linux is a native ELF executable, not a JS file).
 const esbuild = require("esbuild");
 await esbuild.build({
   entryPoints: ["server.ts"],

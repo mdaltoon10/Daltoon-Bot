@@ -2,19 +2,21 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
+import { fileURLToPath } from 'url';
 import {defineConfig} from 'vite';
 
-const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf8'));
+const currentDir = path.dirname(fileURLToPath(import.meta.url));
+const pkg = JSON.parse(fs.readFileSync(path.resolve(currentDir, 'package.json'), 'utf8'));
 
 export default defineConfig(() => {
   return {
     define: {
-      __APP_VERSION__: JSON.stringify(pkg.version || '5.2.4'),
+      __APP_VERSION__: JSON.stringify(pkg.version || '5.2.11'),
     },
     plugins: [react(), tailwindcss()],
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, 'src'),
+        '@': path.resolve(currentDir, 'src'),
       },
     },
     server: {
