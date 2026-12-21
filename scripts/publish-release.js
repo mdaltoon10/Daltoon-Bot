@@ -111,7 +111,7 @@ async function run() {
     // Stage changes (excluding big temp files if any)
     execSync("git add -A", { stdio: "inherit" });
     try {
-      execSync(`git commit -m "release: v${VERSION} - major speed optimizations & fix Server Management package edit/save"`);
+      execSync(`git commit -m "release: v${VERSION} - ultra-fast Telegram bot button responses & step transitions"`);
     } catch {
       console.log("No new changes to commit, proceeding...");
     }
@@ -159,22 +159,16 @@ async function run() {
     const payload = {
       tag_name: `v${VERSION}`,
       target_commitish: "main",
-      name: `v${VERSION} - Major Speed Boost & Fix Package Edit/Save`,
+      name: `v${VERSION} - Ultra-Fast Telegram Bot Navigation & DB Caching`,
       body: `### Daltoon Bot & Dashboard v${VERSION} Release 🚀
 
-#### ⚡ Performance & Speed Improvements:
-- **Ultra-Fast Broadcasts:** Concurrent batched sending (~22–26 msg/s) respecting Telegram rate limits with automatic \`429 retry_after\` handling, single-upload \`file_id\` reuse for media attachments (10x–50x faster), background job execution with live progress bar (\`sent / failed / total\`), and recipient deduplication.
-- **Much Faster Dashboard Load:** Code-split lazy-loaded tabs and \`TelegramMiniApp\`, vendor chunking (\`vendor-react\`, \`vendor-charts\`, \`vendor-icons\`, \`vendor-motion\`), built-in gzip compression middleware (no extra npm dependencies), and instant splash dismissal (main bundle reduced from ~2.7 MB to ~620 KB uncompressed).
-- **Snappier Edits, Deletes & Sync:** SQLite \`PRAGMA data_version\` caching, dirty-key writes (skipping unchanged tables), coalesced SSE notifications, \`/api/data?version=...\` unchanged-check shortcut, paused polling in background tabs, 60s SSL auto-discovery cache, and optimistic UI updates across Server Management.
-- **Faster Updates (\`daltoon-dashboard\`, \`install.sh\`, \`/api/system/update\`):** Shallow \`--depth=1\` git fetches, SHA-256 \`.deps_hash\` skip for unchanged \`npm install\`, Python import check to skip redundant \`pip3 install -U\`, and disabled sourcemaps during build.
-
-#### 🛠️ Bug Fixes:
-- **Fixed Server Management Package Edit → Save Not Saving:**
-  - Normalized Persian/Arabic digits and commas on plan inputs and switched numeric fields to \`noValidate\` + decimal input mode so mobile/decimal edits never fail silently.
-  - Preserved existing \`configStock\` on edit and handled missing/renamed categories safely.
-  - Added write-lock refs for \`vpnPlans\` and \`planCategories\` in \`App.tsx\` so in-flight auto-polls never revert edits/deletes.
-  - Fixed pricing rule box deletion to persist immediately via \`onSaveSettings\`.
-  - Returned updated category list directly from \`POST /api/plan-categories\` and matched plan/category IDs safely as strings.`,
+#### ⚡ Telegram Bot Speed Optimizations:
+- **Instant Button Transitions:** Empty callback acknowledgements (\`answer_callback_query\`) now run asynchronously on a dedicated background pool so the next step renders immediately without waiting an extra Telegram round-trip. Removed duplicate/late callback acks across menus, guides, purchase, and wallet flows.
+- **No Blocking Panel Logins on Click:** Clicking a plan or custom volume option opens the next prompt immediately while pre-warming the X-UI session in the background.
+- **Parallel Mandatory Channel Checks:** Multiple mandatory join channels are now verified concurrently via a thread pool with a 5-minute positive cache and 15-second negative cache (auto-cleared on "عضو شدم✅").
+- **Sub-Millisecond SQLite & Config Caching:** \`bot_db.py\` now uses persistent thread-local WAL connections, global DB/WAL file-signature invalidation (zero cross-thread thrashing across 32 worker threads), dirty-key diff writes, and O(1) indexed lookups for users, verified captcha IDs, and VPN plans. \`bot_config.py\` ties config caching directly to the DB epoch and exposes pre-parsed \`_PANEL_CFG\`.
+- **Faster Local API & Eliminated Double-Sends:** Pooled keep-alive HTTP session in \`bot_utils.py\`, cached button style lookups in \`bot.py\`, eliminated redundant \`clear_user_pending_purchase\` DB writes on every click, ignored \`message is not modified\` cleanly without delete+resend, and added a 60s circuit-breaker cooldown when Telegram rejects custom emojis.
+- **Higher Concurrency:** Increased TeleBot worker pool to \`num_threads=32\` with longer keep-alive \`SESSION_TIME_TO_LIVE = 600\` and tighter timeouts.`,
       draft: false,
       prerelease: false,
     };

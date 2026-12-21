@@ -313,20 +313,24 @@ import sqlite3
 DB_SQLITE_FILE = os.path.join(SCRIPT_DIR, "Daltoon_Bot.db")
 from bot_db import (
     set_db_path, get_sqlite_conn, init_sqlite_db, read_sqlite_db, write_sqlite_db,
-    is_client_matching_colleague, is_sub_active, get_sub_status_emoji, is_colleague_key
+    is_client_matching_colleague, is_sub_active, get_sub_status_emoji, is_colleague_key,
+    get_db_version, get_user_by_id, is_verified_in_db, get_plan_by_id
 )
 
 set_db_path(DB_SQLITE_FILE)
 
 # Initialize the global bot object with placeholder token
 import telebot
+from concurrent.futures import ThreadPoolExecutor as _FastThreadPoolExecutor
+_ack_executor = _FastThreadPoolExecutor(max_workers=8)
+_check_executor = _FastThreadPoolExecutor(max_workers=6)
 try:
-    telebot.apihelper.CONNECT_TIMEOUT = 15
-    telebot.apihelper.READ_TIMEOUT = 45
-    telebot.apihelper.SESSION_TIME_TO_LIVE = 300
+    telebot.apihelper.CONNECT_TIMEOUT = 10
+    telebot.apihelper.READ_TIMEOUT = 30
+    telebot.apihelper.SESSION_TIME_TO_LIVE = 600
 except Exception:
     pass
-bot = telebot.TeleBot("123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11", parse_mode="HTML", threaded=True, num_threads=20)
+bot = telebot.TeleBot("123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11", parse_mode="HTML", threaded=True, num_threads=32)
 
 # get_sqlite_conn() now imported from bot_db
 
@@ -371,14 +375,16 @@ def get_all_servers(include_colleague=True):
     cfg = get_config()
     db = read_sqlite_db()
     db_settings = db.get("settings", {})
-    panel_cfg = {}
-    if db_settings.get("panel_config"):
-        try:
-            p = json.loads(db_settings.get("panel_config"))
-            if isinstance(p, dict):
-                panel_cfg = p
-        except Exception:
-            pass
+    panel_cfg = cfg.get("_PANEL_CFG")
+    if not isinstance(panel_cfg, dict):
+        panel_cfg = {}
+        if db_settings.get("panel_config"):
+            try:
+                p = json.loads(db_settings.get("panel_config"))
+                if isinstance(p, dict):
+                    panel_cfg = p
+            except Exception:
+                pass
 
     # Source of truth resolution for regular servers:
     # Priority: panel_cfg["servers"] -> db_settings["servers"] -> db["servers"] -> cfg["SERVERS"] -> cfg["servers"]
@@ -1352,7 +1358,24 @@ BUTTON_STYLES = {
     "primary": []
 }
 
+_button_style_cache = {}
+_button_style_cache_epoch = -1
+
 def get_button_style(btn_text, cfg):
+    global _button_style_cache, _button_style_cache_epoch
+    ep = get_db_version()
+    if ep != _button_style_cache_epoch:
+        _button_style_cache = {}
+        _button_style_cache_epoch = ep
+    if btn_text in _button_style_cache:
+        return _button_style_cache[btn_text]
+    res = _compute_button_style(btn_text, cfg)
+    if len(_button_style_cache) > 512:
+        _button_style_cache.clear()
+    _button_style_cache[btn_text] = res
+    return res
+
+def _compute_button_style(btn_text, cfg):
     primary_colors = cfg.get("PRIMARY_BUTTON_COLORS") or {}
     
     primary_texts = {
@@ -1598,31 +1621,66 @@ def apply_premium_emojis(text):
                 
     return "".join(parts)
 
+_premium_emoji_cooldown_until = 0.0
+
+def _is_not_modified_error(err):
+    s = str(err).lower()
+    return "message is not modified" in s or "query is too old" in s
+
+def _is_emoji_or_entity_error(err):
+    s = str(err).lower()
+    return any(tok in s for tok in ("custom_emoji", "custom emoji", "document_invalid", "emoji", "can't parse entities", "entity"))
+
+def _should_try_premium_emojis(cfg):
+    return bool(cfg.get("USE_PREMIUM_EMOJIS")) and time.monotonic() >= _premium_emoji_cooldown_until
+
+def _trip_premium_emoji_cooldown():
+    global _premium_emoji_cooldown_until
+    _premium_emoji_cooldown_until = time.monotonic() + 60.0
+
+def _fast_apply_premium_emojis(text, cfg):
+    if not text or not isinstance(text, str):
+        return text
+    custom_emojis = cfg.get("PREMIUM_EMOJI_MAPPING") or PREMIUM_EMOJI_MAPPING
+    if not any(std in text for std in custom_emojis):
+        return text
+    return apply_premium_emojis(text)
+
 orig_send_message = bot.send_message
 def wrapped_send_message(*args, **kwargs):
     cfg = get_config()
     lang = cfg.get("LANG", "fa")
     args_list = list(args)
-    if len(args_list) > 1 and isinstance(args_list[1], str):
-        args_list[1] = translate_text(args_list[1], lang)
-    elif "text" in kwargs and isinstance(kwargs["text"], str):
-        kwargs["text"] = translate_text(kwargs["text"], lang)
+    if lang != "fa":
+        if len(args_list) > 1 and isinstance(args_list[1], str):
+            args_list[1] = translate_text(args_list[1], lang)
+        elif "text" in kwargs and isinstance(kwargs["text"], str):
+            kwargs["text"] = translate_text(kwargs["text"], lang)
     
     if "reply_markup" in kwargs and kwargs["reply_markup"]:
-        kwargs["reply_markup"] = translate_markup(kwargs["reply_markup"], lang)
+        if lang != "fa" or cfg.get("USE_BUTTON_COLORS") or cfg.get("USE_PREMIUM_EMOJIS"):
+            kwargs["reply_markup"] = translate_markup(kwargs["reply_markup"], lang)
         
-    use_premium = cfg.get("USE_PREMIUM_EMOJIS")
-    if use_premium:
+    if _should_try_premium_emojis(cfg):
         p_args = list(args_list)
         p_kwargs = dict(kwargs)
+        changed = False
         if len(p_args) > 1 and isinstance(p_args[1], str):
-            p_args[1] = apply_premium_emojis(p_args[1])
+            new_t = _fast_apply_premium_emojis(p_args[1], cfg)
+            changed = (new_t != p_args[1])
+            p_args[1] = new_t
         elif "text" in p_kwargs and isinstance(p_kwargs["text"], str):
-            p_kwargs["text"] = apply_premium_emojis(p_kwargs["text"])
-        try:
-            return orig_send_message(*p_args, **p_kwargs)
-        except Exception as e:
-            pass # Fallback to original
+            new_t = _fast_apply_premium_emojis(p_kwargs["text"], cfg)
+            changed = (new_t != p_kwargs["text"])
+            p_kwargs["text"] = new_t
+        if changed:
+            try:
+                return orig_send_message(*p_args, **p_kwargs)
+            except Exception as e:
+                if _is_emoji_or_entity_error(e):
+                    _trip_premium_emoji_cooldown()
+                else:
+                    raise
             
     return orig_send_message(*args_list, **kwargs)
 
@@ -1633,37 +1691,64 @@ def wrapped_edit_message_text(*args, **kwargs):
     cfg = get_config()
     lang = cfg.get("LANG", "fa")
     args_list = list(args)
-    if len(args_list) > 0 and isinstance(args_list[0], str):
-        args_list[0] = translate_text(args_list[0], lang)
-    elif "text" in kwargs and isinstance(kwargs["text"], str):
-        kwargs["text"] = translate_text(kwargs["text"], lang)
+    if lang != "fa":
+        if len(args_list) > 0 and isinstance(args_list[0], str):
+            args_list[0] = translate_text(args_list[0], lang)
+        elif "text" in kwargs and isinstance(kwargs["text"], str):
+            kwargs["text"] = translate_text(kwargs["text"], lang)
         
     if "reply_markup" in kwargs and kwargs["reply_markup"]:
-        kwargs["reply_markup"] = translate_markup(kwargs["reply_markup"], lang)
+        if lang != "fa" or cfg.get("USE_BUTTON_COLORS") or cfg.get("USE_PREMIUM_EMOJIS"):
+            kwargs["reply_markup"] = translate_markup(kwargs["reply_markup"], lang)
         
-    use_premium = cfg.get("USE_PREMIUM_EMOJIS")
-    if use_premium:
+    if _should_try_premium_emojis(cfg):
         p_args = list(args_list)
         p_kwargs = dict(kwargs)
+        changed = False
         if len(p_args) > 0 and isinstance(p_args[0], str):
-            p_args[0] = apply_premium_emojis(p_args[0])
+            new_t = _fast_apply_premium_emojis(p_args[0], cfg)
+            changed = (new_t != p_args[0])
+            p_args[0] = new_t
         elif "text" in p_kwargs and isinstance(p_kwargs["text"], str):
-            p_kwargs["text"] = apply_premium_emojis(p_kwargs["text"])
-        try:
-            return orig_edit_message_text(*p_args, **p_kwargs)
-        except Exception as e:
-            pass
+            new_t = _fast_apply_premium_emojis(p_kwargs["text"], cfg)
+            changed = (new_t != p_kwargs["text"])
+            p_kwargs["text"] = new_t
+        if changed:
+            try:
+                return orig_edit_message_text(*p_args, **p_kwargs)
+            except Exception as e:
+                if _is_not_modified_error(e):
+                    return None
+                if _is_emoji_or_entity_error(e):
+                    _trip_premium_emoji_cooldown()
+                else:
+                    raise
             
-    return orig_edit_message_text(*args_list, **kwargs)
+    try:
+        return orig_edit_message_text(*args_list, **kwargs)
+    except Exception as e:
+        if _is_not_modified_error(e):
+            return None
+        raise
 
 bot.edit_message_text = wrapped_edit_message_text
 
 orig_answer_callback_query = bot.answer_callback_query
 def wrapped_answer_callback_query(callback_query_id, text=None, *args, **kwargs):
+    # Fire-and-forget empty callback acks so button step transitions never wait an extra Telegram RTT
+    if not text and not args and not kwargs.get("show_alert") and not kwargs.get("url"):
+        def _bg_ack():
+            try:
+                orig_answer_callback_query(callback_query_id)
+            except Exception:
+                pass
+        _ack_executor.submit(_bg_ack)
+        return True
     if text:
         cfg = get_config()
         lang = cfg.get("LANG", "fa")
-        text = translate_text(text, lang)
+        if lang != "fa":
+            text = translate_text(text, lang)
     return orig_answer_callback_query(callback_query_id, text, *args, **kwargs)
 
 bot.answer_callback_query = wrapped_answer_callback_query
@@ -1674,26 +1759,36 @@ def wrapped_send_photo(*args, **kwargs):
     lang = cfg.get("LANG", "fa")
     args_list = list(args)
     
-    if "caption" in kwargs and isinstance(kwargs["caption"], str):
-        kwargs["caption"] = translate_text(kwargs["caption"], lang)
-    elif len(args_list) > 2 and isinstance(args_list[2], str):
-        args_list[2] = translate_text(args_list[2], lang)
+    if lang != "fa":
+        if "caption" in kwargs and isinstance(kwargs["caption"], str):
+            kwargs["caption"] = translate_text(kwargs["caption"], lang)
+        elif len(args_list) > 2 and isinstance(args_list[2], str):
+            args_list[2] = translate_text(args_list[2], lang)
         
     if "reply_markup" in kwargs and kwargs["reply_markup"]:
-        kwargs["reply_markup"] = translate_markup(kwargs["reply_markup"], lang)
+        if lang != "fa" or cfg.get("USE_BUTTON_COLORS") or cfg.get("USE_PREMIUM_EMOJIS"):
+            kwargs["reply_markup"] = translate_markup(kwargs["reply_markup"], lang)
         
-    use_premium = cfg.get("USE_PREMIUM_EMOJIS")
-    if use_premium:
+    if _should_try_premium_emojis(cfg):
         p_args = list(args_list)
         p_kwargs = dict(kwargs)
+        changed = False
         if "caption" in p_kwargs and isinstance(p_kwargs["caption"], str):
-            p_kwargs["caption"] = apply_premium_emojis(p_kwargs["caption"])
+            new_c = _fast_apply_premium_emojis(p_kwargs["caption"], cfg)
+            changed = (new_c != p_kwargs["caption"])
+            p_kwargs["caption"] = new_c
         elif len(p_args) > 2 and isinstance(p_args[2], str):
-            p_args[2] = apply_premium_emojis(p_args[2])
-        try:
-            return orig_send_photo(*p_args, **p_kwargs)
-        except Exception as e:
-            pass
+            new_c = _fast_apply_premium_emojis(p_args[2], cfg)
+            changed = (new_c != p_args[2])
+            p_args[2] = new_c
+        if changed:
+            try:
+                return orig_send_photo(*p_args, **p_kwargs)
+            except Exception as e:
+                if _is_emoji_or_entity_error(e):
+                    _trip_premium_emoji_cooldown()
+                else:
+                    raise
             
     return orig_send_photo(*args_list, **kwargs)
 
@@ -1705,28 +1800,45 @@ def wrapped_edit_message_caption(*args, **kwargs):
     lang = cfg.get("LANG", "fa")
     args_list = list(args)
     
-    if "caption" in kwargs and isinstance(kwargs["caption"], str):
-        kwargs["caption"] = translate_text(kwargs["caption"], lang)
-    elif len(args_list) > 0 and isinstance(args_list[0], str):
-        args_list[0] = translate_text(args_list[0], lang)
+    if lang != "fa":
+        if "caption" in kwargs and isinstance(kwargs["caption"], str):
+            kwargs["caption"] = translate_text(kwargs["caption"], lang)
+        elif len(args_list) > 0 and isinstance(args_list[0], str):
+            args_list[0] = translate_text(args_list[0], lang)
         
     if "reply_markup" in kwargs and kwargs["reply_markup"]:
-        kwargs["reply_markup"] = translate_markup(kwargs["reply_markup"], lang)
+        if lang != "fa" or cfg.get("USE_BUTTON_COLORS") or cfg.get("USE_PREMIUM_EMOJIS"):
+            kwargs["reply_markup"] = translate_markup(kwargs["reply_markup"], lang)
         
-    use_premium = cfg.get("USE_PREMIUM_EMOJIS")
-    if use_premium:
+    if _should_try_premium_emojis(cfg):
         p_args = list(args_list)
         p_kwargs = dict(kwargs)
+        changed = False
         if "caption" in p_kwargs and isinstance(p_kwargs["caption"], str):
-            p_kwargs["caption"] = apply_premium_emojis(p_kwargs["caption"])
+            new_c = _fast_apply_premium_emojis(p_kwargs["caption"], cfg)
+            changed = (new_c != p_kwargs["caption"])
+            p_kwargs["caption"] = new_c
         elif len(p_args) > 0 and isinstance(p_args[0], str):
-            p_args[0] = apply_premium_emojis(p_args[0])
-        try:
-            return orig_edit_message_caption(*p_args, **p_kwargs)
-        except Exception as e:
-            pass
+            new_c = _fast_apply_premium_emojis(p_args[0], cfg)
+            changed = (new_c != p_args[0])
+            p_args[0] = new_c
+        if changed:
+            try:
+                return orig_edit_message_caption(*p_args, **p_kwargs)
+            except Exception as e:
+                if _is_not_modified_error(e):
+                    return None
+                if _is_emoji_or_entity_error(e):
+                    _trip_premium_emoji_cooldown()
+                else:
+                    raise
             
-    return orig_edit_message_caption(*args_list, **kwargs)
+    try:
+        return orig_edit_message_caption(*args_list, **kwargs)
+    except Exception as e:
+        if _is_not_modified_error(e):
+            return None
+        raise
 
 bot.edit_message_caption = wrapped_edit_message_caption
 
@@ -1734,13 +1846,19 @@ orig_edit_message_reply_markup = bot.edit_message_reply_markup
 def wrapped_edit_message_reply_markup(*args, **kwargs):
     cfg = get_config()
     lang = cfg.get("LANG", "fa")
-    if "reply_markup" in kwargs and kwargs["reply_markup"]:
-        kwargs["reply_markup"] = translate_markup(kwargs["reply_markup"], lang)
-    elif len(args) > 0 and len(args) > 2:
-        args_list = list(args)
-        args_list[2] = translate_markup(args_list[2], lang)
-        args = tuple(args_list)
-    return orig_edit_message_reply_markup(*args, **kwargs)
+    if lang != "fa" or cfg.get("USE_BUTTON_COLORS") or cfg.get("USE_PREMIUM_EMOJIS"):
+        if "reply_markup" in kwargs and kwargs["reply_markup"]:
+            kwargs["reply_markup"] = translate_markup(kwargs["reply_markup"], lang)
+        elif len(args) > 0 and len(args) > 2:
+            args_list = list(args)
+            args_list[2] = translate_markup(args_list[2], lang)
+            args = tuple(args_list)
+    try:
+        return orig_edit_message_reply_markup(*args, **kwargs)
+    except Exception as e:
+        if _is_not_modified_error(e):
+            return None
+        raise
 bot.edit_message_reply_markup = wrapped_edit_message_reply_markup
 
 
@@ -4700,17 +4818,26 @@ def get_user_pending_purchase(tg_id):
         )
     return None, None, None, None, None, None
 
+_PENDING_PURCHASE_KEYS = (
+    "pendingPurchasePlanId",
+    "pendingPurchaseClientName",
+    "pendingPurchaseServerId",
+    "pendingPurchaseCustomGb",
+    "pendingPurchaseCustomDays",
+    "pendingPurchaseCustomPrice",
+)
+
 def clear_user_pending_purchase(tg_id):
+    user = get_user_by_id(tg_id)
+    if not user:
+        return
+    # Skip expensive DB rewrite when user has no pending purchase state
+    if not any(k in user for k in _PENDING_PURCHASE_KEYS):
+        return
     db = read_sqlite_db()
-    user = next((u for u in db.get("users", []) if str(u.get("userId")) == str(tg_id)), None)
-    if user:
-        user.pop("pendingPurchasePlanId", None)
-        user.pop("pendingPurchaseClientName", None)
-        user.pop("pendingPurchaseServerId", None)
-        user.pop("pendingPurchaseCustomGb", None)
-        user.pop("pendingPurchaseCustomDays", None)
-        user.pop("pendingPurchaseCustomPrice", None)
-        write_sqlite_db(db)
+    for k in _PENDING_PURCHASE_KEYS:
+        user.pop(k, None)
+    write_sqlite_db(db)
 
 def to_persian_digits(s):
     eng = "0123456789"
@@ -4972,25 +5099,28 @@ def add_to_verified_users(db, user_id, username=None, first_name=None):
 
 def is_user_human_verified(user_id):
     """
-    Checks whether a user has already solved the Captcha.
+    Checks whether a user has already solved the Captcha using O(1) indexed cache.
     If Captcha is disabled in panel settings, returns True automatically.
     """
     cfg = get_config()
     if not cfg.get("CAPTCHA_ACTIVE", True):
         return True
-        
-    db = read_sqlite_db()
-    
-    # 1. Check verified_users list
-    verified_list = db.get("verified_users", [])
-    if isinstance(verified_list, list):
-        if any(str(u.get("userId") or "").strip() == str(user_id).strip() for u in verified_list):
-            user = next((u for u in db.get("users", []) if str(u.get("userId") or u.get("user_id") or u.get("id") or "").strip() == str(user_id).strip()), None)
-            if user and (not user.get("isHumanVerified") or not user.get("captchaPassed")):
-                user["isHumanVerified"] = True
-                user["captchaPassed"] = True
-                write_sqlite_db(db)
-            return True
+
+    if is_verified_in_db(user_id):
+        user = get_user_by_id(user_id)
+        if user and (not user.get("isHumanVerified") or not user.get("captchaPassed")):
+            def _sync_verified_flags():
+                try:
+                    db = read_sqlite_db()
+                    u = get_user_by_id(user_id)
+                    if u and (not u.get("isHumanVerified") or not u.get("captchaPassed")):
+                        u["isHumanVerified"] = True
+                        u["captchaPassed"] = True
+                        write_sqlite_db(db)
+                except Exception:
+                    pass
+            _ack_executor.submit(_sync_verified_flags)
+        return True
 
     return False
 
@@ -5147,9 +5277,9 @@ def award_referral_if_eligible(user_id):
 
 
 def register_tg_user(tg_id, username, referral_id=None):
-    db = read_sqlite_db()
-    user = next((u for u in db.get("users", []) if str(u.get("userId") or u.get("user_id") or u.get("telegram_id") or u.get("id") or "").strip() == str(tg_id).strip()), None)
+    user = get_user_by_id(tg_id)
     if not user:
+        db = read_sqlite_db()
         join_date = get_tehran_date_str()
         new_user = {
             "userId": int(tg_id) if str(tg_id).isdigit() else tg_id,
@@ -5164,17 +5294,17 @@ def register_tg_user(tg_id, username, referral_id=None):
         }
         
         try:
-            notify_admins_of_event(
-                "🆕",
-                "ورود و عضویت کاربر جدید",
-                "یک کاربر جدید با موفقیت در ربات عضو و حساب او ایجاد شد.",
-                user_info={"userId": tg_id, "username": username}
-            )
+            threading.Thread(
+                target=notify_admins_of_event,
+                args=("🆕", "ورود و عضویت کاربر جدید", "یک کاربر جدید با موفقیت در ربات عضو و حساب او ایجاد شد."),
+                kwargs={"user_info": {"userId": tg_id, "username": username}},
+                daemon=True
+            ).start()
         except Exception as e:
             print("[New User Notif Error]", e)
         
         if referral_id and str(referral_id) != str(tg_id):
-            referrer = next((u for u in db.get("users", []) if str(u.get("userId")) == str(referral_id)), None)
+            referrer = get_user_by_id(referral_id)
             if referrer:
                 new_user["referredBy"] = int(referral_id) if str(referral_id).isdigit() else referral_id
                 print(f"[Referral] Attached pending referral_id={referral_id} to new user={tg_id} (will award after captcha & channel verification)")
@@ -5183,22 +5313,22 @@ def register_tg_user(tg_id, username, referral_id=None):
         write_sqlite_db(db)
         print(f"[Database] Registered new user into SQLite: {tg_id}")
         try:
-            log_action(tg_id, username or f"user_{tg_id}", "ثبت‌نام کاربر", f"کاربر جدید با شناسه {tg_id} برای اولین بار عضو ربات شد.")
+            threading.Thread(target=log_action, args=(tg_id, username or f"user_{tg_id}", "ثبت‌نام کاربر", f"کاربر جدید با شناسه {tg_id} برای اولین بار عضو ربات شد."), daemon=True).start()
         except Exception as e:
             print("Error logging user registration:", e)
     elif username and user.get("username") != username:
+        db = read_sqlite_db()
         user["username"] = username
         write_sqlite_db(db)
 
 def get_user_data(tg_id):
-    db = read_sqlite_db()
-    u = next((u for u in db.get("users", []) if str(u.get("userId") or u.get("user_id") or u.get("telegram_id") or u.get("id")) == str(tg_id)), None)
+    u = get_user_by_id(tg_id)
     if u:
         if "walletBalance" not in u:
             bal = u.get("wallet_balance") if u.get("wallet_balance") is not None else u.get("balance") if u.get("balance") is not None else u.get("credit", 0.0)
             try:
                 u["walletBalance"] = float(bal)
-            except:
+            except Exception:
                 u["walletBalance"] = 0.0
     return u
 
@@ -6397,6 +6527,12 @@ def get_main_reply_keyboard():
 _member_cache = {}
 _member_cache_lock = threading.Lock()
 
+def invalidate_member_cache(user_id):
+    prefix = f"{user_id}:"
+    with _member_cache_lock:
+        for k in [k for k in _member_cache if k.startswith(prefix)]:
+            _member_cache.pop(k, None)
+
 def is_user_member_of_single_channel(user_id, channel):
     global _member_cache
     channel = channel.strip()
@@ -6408,7 +6544,8 @@ def is_user_member_of_single_channel(user_id, channel):
     with _member_cache_lock:
         if cache_key in _member_cache:
             res, ts = _member_cache[cache_key]
-            if now - ts < 120.0:  # Cache member checks for 2 minutes
+            ttl = 300.0 if res else 15.0  # Cache members for 5 min, non-members for 15s
+            if now - ts < ttl:
                 return res
         
     clean_channel = channel.strip()
@@ -6449,6 +6586,7 @@ def is_user_member_of_single_channel(user_id, channel):
         with _member_cache_lock:
             _member_cache[cache_key] = (True, now)
         return True
+
 def is_user_member_of_channel(user_id):
     cfg = get_config()
     if not cfg.get("MANDATORY_JOIN_ACTIVE"):
@@ -6456,7 +6594,7 @@ def is_user_member_of_channel(user_id):
     
     # Bypass for owner or administrators
     if user_id == cfg.get("OWNER_ID") or user_id in cfg.get("ADMINS", []):
-         return True
+        return True
 
     channels = []
     # Try multiple channels first
@@ -6473,11 +6611,12 @@ def is_user_member_of_channel(user_id):
     if not channels:
         return True
 
-    for chan in channels:
-        if not is_user_member_of_single_channel(user_id, chan):
-            return False
-            
-    return True
+    if len(channels) == 1:
+        return is_user_member_of_single_channel(user_id, channels[0])
+
+    # Check multiple mandatory channels in parallel to avoid sequential Telegram API latency
+    futures = [_check_executor.submit(is_user_member_of_single_channel, user_id, chan) for chan in channels]
+    return all(f.result() for f in futures)
 
 def get_channel_join_link(channel):
     channel = channel.strip()
@@ -6944,7 +7083,7 @@ def start_cmd(message):
                 print(f"Error pinning message in start_cmd: {pin_err}")
 
 @bot.message_handler(commands=['buy'])
-def buy_cmd(message, call=None):
+def buy_cmd(message, call=None, skip_reset=False):
     tg_id = message.from_user.id
     username = message.from_user.username
     
@@ -6952,14 +7091,15 @@ def buy_cmd(message, call=None):
         send_captcha_challenge(message.chat.id, tg_id)
         return
         
-    try:
-        bot.clear_step_handlers_by_chat_id(chat_id=message.chat.id)
-    except Exception:
-        pass
-    try:
-        clear_user_pending_purchase(tg_id)
-    except Exception:
-        pass
+    if not skip_reset:
+        try:
+            bot.clear_step_handlers_by_chat_id(chat_id=message.chat.id)
+        except Exception:
+            pass
+        try:
+            clear_user_pending_purchase(tg_id)
+        except Exception:
+            pass
         
     register_tg_user(tg_id, username)
     user = get_user_data(tg_id)
@@ -7221,7 +7361,7 @@ def handle_main_menu_callback(call):
 
     elif action == "mm_btnBuyNew" or action == "mm_btnBuy":
         message.from_user = call.from_user
-        buy_cmd(message, call=call)
+        buy_cmd(message, call=call, skip_reset=True)
         return
 
     elif action == "mm_btnColleagues":
@@ -7360,14 +7500,14 @@ def handle_main_menu_callback(call):
         join_date_g = user.get("joinDate") if user else None
         if not join_date_g:
             join_date_g = get_tehran_date_str()
-            # update user in db to store it
-            if user: user["joinDate"] = join_date_g
-            db_conn = read_sqlite_db()
-            for u in db_conn.get("users", []):
-                if str(u.get("userId")) == str(tg_id):
-                    u["joinDate"] = join_date_g
-                    break
-            write_sqlite_db(db_conn)
+            if user:
+                user["joinDate"] = join_date_g
+                def _save_join_date():
+                    try:
+                        write_sqlite_db(db)
+                    except Exception:
+                        pass
+                _ack_executor.submit(_save_join_date)
             
         f_date = format_gregorian_to_jalali_str(join_date_g)
 
@@ -7530,7 +7670,6 @@ def handle_main_menu_callback(call):
         bot.send_message(message.chat.id, support_txt, parse_mode="HTML")
         
     elif action == "mm_btnTicketSupport":
-        bot.answer_callback_query(call.id)
         show_ticket_main_menu(message.chat.id)
         
     # 5. Free Test
@@ -8447,6 +8586,8 @@ def edit_or_reply_message(call, text, reply_markup=None, parse_mode="HTML"):
         try:
             return bot.edit_message_text(text=text, chat_id=message.chat.id, message_id=message.message_id, parse_mode=parse_mode, reply_markup=reply_markup)
         except Exception as e:
+            if _is_not_modified_error(e):
+                return None
             print(f"[edit_or_reply_message Fallback] {e}")
             try:
                 bot.delete_message(chat_id=message.chat.id, message_id=message.message_id)
@@ -8535,6 +8676,7 @@ def callback_handler(call):
         send_captcha_challenge(call.message.chat.id, tg_id)
         return
     if call.data == "check_mandatory_join":
+        invalidate_member_cache(tg_id)
         if is_user_member_of_channel(tg_id):
             bot.answer_callback_query(call.id, "✅ عضویت شما با موفقیت تایید شد! خوش آمدید.", show_alert=True)
             try:
@@ -10338,18 +10480,10 @@ def callback_handler(call):
             )
             return
         server_id = call.data.replace("custom_vol_", "")
-        
-        # PRE-CHECK: Ensure server is available before proceeding
-        if not login_xui(server_id):
-            session = get_session()
-            last_err = getattr(session, "last_login_error", "ارتباط با پنل برقرار نشد")
-            bot.send_message(
-                call.message.chat.id, 
-                f"❌ <b>خطا در اتصال به پنل!</b>\n\nجزئیات: {last_err}\n\nمتاسفانه در حال حاضر امکان ساخت کانفیگ روی این سرور فراهم نیست. لطفاً بعداً تلاش کنید یا سرور دیگری را انتخاب کنید.", 
-                parse_mode="HTML",
-                reply_markup=get_custom_keyboard()
-            )
-            return
+
+        # Pre-warm X-UI login in background so entering volume step opens instantaneously
+        if server_id:
+            _ack_executor.submit(lambda sid=server_id: login_xui(sid))
 
         msg = bot.send_message(
             call.message.chat.id,
@@ -10823,17 +10957,9 @@ def callback_handler(call):
         srv = next((s for s in servers if str(s.get("id")) == str(server_id)), None)
         server_name = srv.get("remark") or srv.get("name") if srv else str(server_id)
         
-        # PRE-CHECK: Ensure server is available before proceeding
-        if not login_xui(server_id):
-            session = get_session()
-            last_err = getattr(session, "last_login_error", "ارتباط با پنل برقرار نشد")
-            bot.send_message(
-                call.message.chat.id, 
-                f"❌ <b>خطا در اتصال به پنل!</b>\n\nجزئیات: {last_err}\n\nمتاسفانه در حال حاضر امکان ساخت کانفیگ روی این سرور فراهم نیست. لطفاً بعداً تلاش کنید یا سرور دیگری را انتخاب کنید.", 
-                parse_mode="HTML",
-                reply_markup=get_custom_keyboard()
-            )
-            return
+        # Pre-warm X-UI login in background so username prompt shows instantaneously
+        if server_id:
+            _ack_executor.submit(lambda sid=server_id: login_xui(sid))
         
         # Ask for username first
         msg = bot.send_message(
@@ -10844,7 +10970,6 @@ def callback_handler(call):
             reply_markup=get_cancel_keyboard(back_callback=f"srvsel_{server_id}" if server_id else "mm_btnBuyNew")
         )
         bot.register_next_step_handler(msg, process_purchase_username_manual, plan_id, spec)
-        bot.answer_callback_query(call.id)
 
     elif call.data.startswith("hasdisc:"):
         try:
@@ -10888,6 +11013,7 @@ def callback_handler(call):
         return
 
     elif call.data.startswith("charge_amount_"):
+        bot.answer_callback_query(call.id)
         try:
             amount = int(call.data.split("_")[-1])
             tg_id = call.from_user.id
@@ -10901,16 +11027,15 @@ def callback_handler(call):
                 f"📸 پس از انتقال/واریز، <b>فقط عکس فیش یا رسید پرداختی خود را به این چت بفرستید</b> تا جهت تایید و شارژ برای ادمین ثبت شود."
             )
             bot.edit_message_text(text, chat_id=call.message.chat.id, message_id=call.message.message_id, parse_mode="HTML", reply_markup=get_cancel_keyboard())
-            bot.answer_callback_query(call.id)
         except Exception as e:
             print(f"[Error Charge Amount Init] {e}")
 
     elif call.data == "upload_receipt":
+        bot.answer_callback_query(call.id)
         bot.send_message(
             call.message.chat.id, 
             "📸 لطفا ابتدا از دکمه‌های بالا مبلغی را برای شارژ انتخاب کنید تا جزئیات پرداخت کارت برای شما فرستاده شود."
         )
-        bot.answer_callback_query(call.id)
 
     elif call.data == "btn_wallet_shortcut":
         call.data = "mm_btnWallet"
@@ -10948,6 +11073,7 @@ def callback_handler(call):
         bot.register_next_step_handler(call.message, process_gift_code)
 
     elif call.data == "guide_conn_menu":
+        bot.answer_callback_query(call.id)
         markup = types.InlineKeyboardMarkup(row_width=1)
         markup.add(
             types.InlineKeyboardButton("📱 آموزش اتصال در موبایل (HAPP) ⭐", callback_data="guide_item_happ"),
@@ -10983,9 +11109,8 @@ def callback_handler(call):
                 parse_mode="HTML",
                 reply_markup=markup
             )
-        bot.answer_callback_query(call.id)
-
     elif call.data == "guide_update_menu":
+        bot.answer_callback_query(call.id)
         markup = types.InlineKeyboardMarkup(row_width=1)
         markup.add(types.InlineKeyboardButton("🔙 بازگشت به منوی آموزش‌ها", callback_data="mm_btnGuides"))
         update_text = (
@@ -11017,9 +11142,8 @@ def callback_handler(call):
                 parse_mode="HTML",
                 reply_markup=markup
             )
-        bot.answer_callback_query(call.id)
-
     elif call.data == "guide_crypto_menu":
+        bot.answer_callback_query(call.id)
         markup = types.InlineKeyboardMarkup(row_width=1)
         markup.add(types.InlineKeyboardButton("🔙 بازگشت به منوی آموزش‌ها", callback_data="mm_btnGuides"))
         
@@ -11055,9 +11179,8 @@ def callback_handler(call):
                 parse_mode="HTML",
                 reply_markup=markup
             )
-        bot.answer_callback_query(call.id)
-
     elif call.data.startswith("guide_item_"):
+        bot.answer_callback_query(call.id)
         item = call.data.replace("guide_item_", "")
         markup = types.InlineKeyboardMarkup(row_width=1)
         markup.add(types.InlineKeyboardButton("🔙 بازگشت به لیست آموزش‌ها", callback_data="guide_conn_menu"))
@@ -11212,8 +11335,6 @@ def callback_handler(call):
                     parse_mode="HTML",
                     reply_markup=markup
                 )
-                
-        bot.answer_callback_query(call.id)
 
     elif call.data == "btn_back_home":
         bot.answer_callback_query(call.id)
@@ -12877,22 +12998,17 @@ def process_colleague_change_password_pass(message, acc_id, new_user):
 
 def is_custom_pricing_enabled():
     try:
-        db = read_sqlite_db()
-        settings_data = db.get("settings", {})
-        import json
-        panel_config_raw = settings_data.get("panel_config", "{}")
-        panel_config = {}
-        if isinstance(panel_config_raw, dict):
-            panel_config = panel_config_raw
-        elif isinstance(panel_config_raw, str) and panel_config_raw:
-            try:
-                panel_config = json.loads(panel_config_raw)
-            except Exception:
-                panel_config = {}
-        
+        cfg = get_config()
+        panel_config = cfg.get("_PANEL_CFG")
+        if not isinstance(panel_config, dict):
+            db = read_sqlite_db()
+            settings_data = db.get("settings", {})
+            panel_config_raw = settings_data.get("panel_config", "{}")
+            panel_config = panel_config_raw if isinstance(panel_config_raw, dict) else (json.loads(panel_config_raw) if panel_config_raw else {})
+            val2 = settings_data.get("isCustomPricingActive")
+        else:
+            val2 = panel_config.get("isCustomPricingActive")
         val1 = panel_config.get("isCustomPricingActive")
-        val2 = settings_data.get("isCustomPricingActive")
-        
         if val1 is False or val2 is False:
             return False
         if str(val1).lower() == "false" or str(val2).lower() == "false":
@@ -12902,17 +13018,21 @@ def is_custom_pricing_enabled():
         return True
 
 def get_custom_pricing_limits(server_id):
-    db = read_sqlite_db()
-    settings_data = db.get("settings", {})
-    import json
-    try:
-        panel_config = json.loads(settings_data.get("panel_config", "{}"))
+    cfg = get_config()
+    panel_config = cfg.get("_PANEL_CFG")
+    if isinstance(panel_config, dict):
         custom_pricing = panel_config.get("customPricingBoxes", [])
-    except:
-        panel_config = {}
-        custom_pricing = []
-    if not custom_pricing:
-        custom_pricing = settings_data.get("customPricingBoxes", [])
+    else:
+        db = read_sqlite_db()
+        settings_data = db.get("settings", {})
+        try:
+            panel_config = json.loads(settings_data.get("panel_config", "{}"))
+            custom_pricing = panel_config.get("customPricingBoxes", [])
+        except Exception:
+            panel_config = {}
+            custom_pricing = []
+        if not custom_pricing:
+            custom_pricing = settings_data.get("customPricingBoxes", [])
             
     min_gb = 1
     min_days = 1

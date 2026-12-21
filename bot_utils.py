@@ -5,8 +5,26 @@
 import re
 import os
 import json
+import threading
 import requests
+from requests.adapters import HTTPAdapter
 from urllib.parse import urlparse
+
+_local_api_session = None
+_local_api_session_lock = threading.Lock()
+
+def _get_local_api_session():
+    global _local_api_session
+    if _local_api_session is None:
+        with _local_api_session_lock:
+            if _local_api_session is None:
+                s = requests.Session()
+                adapter = HTTPAdapter(pool_connections=10, pool_maxsize=20, max_retries=0)
+                s.mount("http://", adapter)
+                s.mount("https://", adapter)
+                s.trust_env = False
+                _local_api_session = s
+    return _local_api_session
 
 def normalize_xui_url(url):
     if not url:
@@ -140,7 +158,6 @@ def get_local_server_port():
         if settings.get("serverPort"):
             return int(settings["serverPort"])
         if settings.get("panel_config"):
-            import json
             pc = json.loads(settings["panel_config"])
             if pc.get("serverPort"):
                 return int(pc["serverPort"])
@@ -150,16 +167,18 @@ def get_local_server_port():
 
 def call_local_api(endpoint_path, method="POST", json_payload=None, timeout=60):
     port = get_local_server_port()
+    sess = _get_local_api_session()
     # Try 127.0.0.1 first to prevent localhost IPv6 resolution delays, fallback to localhost
-    hosts = ["127.0.0.1", "localhost"]
+    hosts = ("127.0.0.1", "localhost")
     last_err = None
+    is_post = method.upper() == "POST"
     for host in hosts:
         url = f"http://{host}:{port}{endpoint_path}"
         try:
-            if method.upper() == "POST":
-                resp = requests.post(url, json=json_payload, timeout=timeout)
+            if is_post:
+                resp = sess.post(url, json=json_payload, timeout=timeout)
             else:
-                resp = requests.get(url, timeout=timeout)
+                resp = sess.get(url, timeout=timeout)
             try:
                 data = resp.json()
             except Exception:

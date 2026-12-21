@@ -7,27 +7,27 @@ import threading
 from urllib.parse import urlparse
 
 _cached_config = None
-_cached_config_time = 0.0
+_cached_config_epoch = -1
 _config_lock = threading.Lock()
-_CONFIG_CACHE_TTL = 1.0  # 1-second TTL for instantaneous sub-millisecond retrieval
 
 def invalidate_config_cache():
-    global _cached_config, _cached_config_time
+    global _cached_config, _cached_config_epoch
     _cached_config = None
-    _cached_config_time = 0.0
+    _cached_config_epoch = -1
 
 def get_config(force_refresh=False):
-    global _cached_config, _cached_config_time
-    now = time.time()
-    if not force_refresh and _cached_config is not None and (now - _cached_config_time) < _CONFIG_CACHE_TTL:
+    global _cached_config, _cached_config_epoch
+    from bot_db import get_db_version, read_sqlite_db
+    from bot_utils import normalize_xui_url
+
+    current_epoch = get_db_version()
+    if not force_refresh and _cached_config is not None and _cached_config_epoch == current_epoch:
         return _cached_config
 
     with _config_lock:
-        if not force_refresh and _cached_config is not None and (time.time() - _cached_config_time) < _CONFIG_CACHE_TTL:
+        current_epoch = get_db_version()
+        if not force_refresh and _cached_config is not None and _cached_config_epoch == current_epoch:
             return _cached_config
-
-        from bot_db import read_sqlite_db
-        from bot_utils import normalize_xui_url
 
         config = {
         "BOT_TOKEN": os.getenv("BOT_TOKEN", ""),
@@ -67,10 +67,11 @@ def get_config(force_refresh=False):
         "QR_COLOR": "",
         "QR_LOGO": "",
         "CURRENCY": "تومان",
-        "LANG": "fa"
+        "LANG": "fa",
+        "_PANEL_CFG": {}
     }
     try:
-        db = read_sqlite_db()
+        db = read_sqlite_db(force_refresh=force_refresh)
         settings = db.get("settings", {})
         settings_str = settings.get("panel_config")
         
@@ -79,12 +80,17 @@ def get_config(force_refresh=False):
             del panel_cfg["panel_config"]
 
         if settings_str:
-            try:
-                pc = json.loads(settings_str)
-                if isinstance(pc, dict):
-                    panel_cfg.update(pc)
-            except:
-                pass
+            if isinstance(settings_str, dict):
+                panel_cfg.update(settings_str)
+            else:
+                try:
+                    pc = json.loads(settings_str)
+                    if isinstance(pc, dict):
+                        panel_cfg.update(pc)
+                except Exception:
+                    pass
+
+        config["_PANEL_CFG"] = panel_cfg
 
         if "admins" in panel_cfg and isinstance(panel_cfg["admins"], list):
             config["ADMINS"] = list(set([int(adm["userId"]) for adm in panel_cfg["admins"] if "userId" in adm and adm.get("userId")]))
@@ -102,9 +108,9 @@ def get_config(force_refresh=False):
         if panel_cfg.get("ownerId"):
             config["OWNER_ID"] = int(panel_cfg["ownerId"])
         if panel_cfg.get("cardNumber"):
-            config["CARD_NUMBER"] = panel_cfg["cardNumber"]
+            config["CARD_NUMBER"] = panel_cfg.get("cardNumber")
         if panel_cfg.get("cardHolder"):
-            config["CARD_HOLDER"] = panel_cfg["cardHolder"]
+            config["CARD_HOLDER"] = panel_cfg.get("cardHolder")
         if panel_cfg.get("botWebUrl"):
             config["BOT_WEB_URL"] = panel_cfg["botWebUrl"].rstrip("/")
 
@@ -131,11 +137,11 @@ def get_config(force_refresh=False):
         config["FREE_TEST_SERVER_ID"] = panel_cfg.get("freeTestServerId")
         try:
             config["FREE_TEST_GB"] = float(panel_cfg.get("freeTestGb", 0.1))
-        except:
+        except Exception:
             config["FREE_TEST_GB"] = 0.1
         try:
             config["FREE_TEST_DAYS"] = float(panel_cfg.get("freeTestDays", 1.0))
-        except:
+        except Exception:
             config["FREE_TEST_DAYS"] = 1.0
 
         config["HIDE_BUY_NEW"] = bool(panel_cfg.get("hideBtnBuyNew", False))
@@ -287,8 +293,8 @@ def get_config(force_refresh=False):
                 config[key] = panel_cfg[key]
         
         _cached_config = config
-        _cached_config_time = time.time()
+        _cached_config_epoch = get_db_version()
     except Exception as e:
         print(f"[get_config error] {e}")
 
-    return config
+    return _cached_config if _cached_config is not None else config

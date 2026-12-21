@@ -11,7 +11,7 @@ const pkg = JSON.parse(fs.readFileSync(path.resolve(currentDir, 'package.json'),
 export default defineConfig(() => {
   return {
     define: {
-      __APP_VERSION__: JSON.stringify(pkg.version || '5.3.0'),
+      __APP_VERSION__: JSON.stringify(pkg.version || '5.3.1'),
     },
     plugins: [react(), tailwindcss()],
     resolve: {
