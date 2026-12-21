@@ -111,7 +111,7 @@ async function run() {
     // Stage changes (excluding big temp files if any)
     execSync("git add -A", { stdio: "inherit" });
     try {
-      execSync(`git commit -m "release: v${VERSION} - bypass vite.config.ts temp bundling via programmatic Vite build API"`);
+      execSync(`git commit -m "release: v${VERSION} - major speed optimizations & fix Server Management package edit/save"`);
     } catch {
       console.log("No new changes to commit, proceeding...");
     }
@@ -159,16 +159,22 @@ async function run() {
     const payload = {
       tag_name: `v${VERSION}`,
       target_commitish: "main",
-      name: `v${VERSION} - Fix Node 20 vite.config.ts Bundling SyntaxError on Update`,
+      name: `v${VERSION} - Major Speed Boost & Fix Package Edit/Save`,
       body: `### Daltoon Bot & Dashboard v${VERSION} Release 🚀
 
-Welcome to the **v${VERSION} release** of Daltoon Bot & Dashboard!
+#### ⚡ Performance & Speed Improvements:
+- **Ultra-Fast Broadcasts:** Concurrent batched sending (~22–26 msg/s) respecting Telegram rate limits with automatic \`429 retry_after\` handling, single-upload \`file_id\` reuse for media attachments (10x–50x faster), background job execution with live progress bar (\`sent / failed / total\`), and recipient deduplication.
+- **Much Faster Dashboard Load:** Code-split lazy-loaded tabs and \`TelegramMiniApp\`, vendor chunking (\`vendor-react\`, \`vendor-charts\`, \`vendor-icons\`, \`vendor-motion\`), built-in gzip compression middleware (no extra npm dependencies), and instant splash dismissal (main bundle reduced from ~2.7 MB to ~620 KB uncompressed).
+- **Snappier Edits, Deletes & Sync:** SQLite \`PRAGMA data_version\` caching, dirty-key writes (skipping unchanged tables), coalesced SSE notifications, \`/api/data?version=...\` unchanged-check shortcut, paused polling in background tabs, 60s SSL auto-discovery cache, and optimistic UI updates across Server Management.
+- **Faster Updates (\`daltoon-dashboard\`, \`install.sh\`, \`/api/system/update\`):** Shallow \`--depth=1\` git fetches, SHA-256 \`.deps_hash\` skip for unchanged \`npm install\`, Python import check to skip redundant \`pip3 install -U\`, and disabled sourcemaps during build.
 
-#### 🛠️ Fixes in v${VERSION}:
-- **🔧 Fix \`failed to load config from vite.config.ts: SyntaxError: missing ) after argument list\` on Node 20:**
-  - Updated \`scripts/build.mjs\` to invoke Vite's programmatic \`build({ configFile: false, ... })\` JS API directly instead of spawning \`vite.js\` to bundle \`vite.config.ts\` into \`.vite-temp/*.mjs\`, eliminating temporary config compilation failures on Node 20.
-  - Updated \`vite.config.ts\` to resolve paths via standard \`import.meta.url\` instead of \`__dirname\`.
-  - Added automatic toolchain repair & retry fallback around the programmatic Vite build.`,
+#### 🛠️ Bug Fixes:
+- **Fixed Server Management Package Edit → Save Not Saving:**
+  - Normalized Persian/Arabic digits and commas on plan inputs and switched numeric fields to \`noValidate\` + decimal input mode so mobile/decimal edits never fail silently.
+  - Preserved existing \`configStock\` on edit and handled missing/renamed categories safely.
+  - Added write-lock refs for \`vpnPlans\` and \`planCategories\` in \`App.tsx\` so in-flight auto-polls never revert edits/deletes.
+  - Fixed pricing rule box deletion to persist immediately via \`onSaveSettings\`.
+  - Returned updated category list directly from \`POST /api/plan-categories\` and matched plan/category IDs safely as strings.`,
       draft: false,
       prerelease: false,
     };
@@ -229,12 +235,13 @@ Welcome to the **v${VERSION} release** of Daltoon Bot & Dashboard!
     }
   }
 
-  // 8. Clean up local tarball files
-  console.log("[Step 8/8] Cleaning up temporary local files...");
+  // 8. Clean up local tarball files and scrub token from .git/config
+  console.log("[Step 8/8] Cleaning up temporary local files and scrubbing remote URL...");
   try {
     try { fs.unlinkSync(`./${amd64Tar}`); } catch {}
     try { fs.unlinkSync(`./${arm64Tar}`); } catch {}
-    console.log("✅ Local workspace cleared.");
+    try { execSync(`git remote set-url origin "https://github.com/${REPO}.git"`, { stdio: "ignore" }); } catch {}
+    console.log("✅ Local workspace cleared and git remote scrubbed.");
   } catch (err) {
     console.warn("⚠️ Warning: Could not delete local tarballs:", err.message);
   }

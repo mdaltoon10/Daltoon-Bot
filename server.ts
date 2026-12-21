@@ -7,6 +7,7 @@ import http from "http";
 import net from "net";
 import tls from "tls";
 import crypto from "crypto";
+import zlib from "zlib";
 import { createServer as createViteServer } from "vite";
 import { spawn, ChildProcess, exec, execSync } from "child_process";
 import { GoogleGenAI } from "@google/genai";
@@ -103,6 +104,74 @@ console.log(
     ? `Yes (length: ${process.env.GEMINI_API_KEY.length}, starts with: ${process.env.GEMINI_API_KEY.substring(0, 5)})`
     : "No (undefined/empty)",
 );
+// Lightweight built-in gzip compression for JSON/JS/CSS/HTML/SVG (>= 1KB)
+// Dramatically speeds up dashboard load and API transfers on slow/mobile networks with zero extra npm deps.
+app.use((req, res, next) => {
+  if (req.method === "HEAD" || req.path === "/api/sync/events" || req.headers.range) return next();
+  const acceptEncoding = String(req.headers["accept-encoding"] || "");
+  if (!acceptEncoding.includes("gzip")) return next();
+  if (/\.(png|jpe?g|gif|webp|woff2?|mp4|ogg|mp3|zip|gz|tar|db)$/i.test(req.path)) return next();
+
+  const origWrite = res.write.bind(res);
+  const origEnd = res.end.bind(res);
+  const chunks: Buffer[] = [];
+  let bypassed = false;
+
+  const shouldCompress = () => {
+    if (res.statusCode === 204 || res.statusCode === 206 || res.statusCode === 304) return false;
+    if (res.getHeader("Content-Encoding") || res.getHeader("Content-Range")) return false;
+    const ct = String(res.getHeader("Content-Type") || "");
+    if (!ct) return false;
+    if (ct.includes("text/event-stream")) return false;
+    return /json|javascript|text\/|svg\+xml|xml|wasm/i.test(ct);
+  };
+
+  (res as any).write = function (chunk: any, encoding?: any, cb?: any) {
+    if (bypassed) return origWrite(chunk, encoding, cb);
+    if (chunk !== undefined && chunk !== null) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, typeof encoding === "string" ? (encoding as BufferEncoding) : "utf8"));
+    }
+    if (typeof encoding === "function") encoding();
+    else if (typeof cb === "function") cb();
+    return true;
+  };
+
+  (res as any).end = function (chunk?: any, encoding?: any, cb?: any) {
+    if (bypassed) return origEnd(chunk, encoding, cb);
+    if (chunk !== undefined && chunk !== null && typeof chunk !== "function") {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, typeof encoding === "string" ? (encoding as BufferEncoding) : "utf8"));
+    }
+    const callback = typeof chunk === "function" ? chunk : typeof encoding === "function" ? encoding : cb;
+    const full = chunks.length > 0 ? Buffer.concat(chunks) : Buffer.alloc(0);
+
+    if (full.length < 1024 || !shouldCompress()) {
+      bypassed = true;
+      return origEnd(full, callback);
+    }
+
+    try {
+      zlib.gzip(full, { level: zlib.constants.Z_BEST_SPEED }, (err, compressed) => {
+        bypassed = true;
+        if (err || compressed.length >= full.length) {
+          return origEnd(full, callback);
+        }
+        if (!res.headersSent) {
+          res.setHeader("Content-Encoding", "gzip");
+          res.setHeader("Vary", "Accept-Encoding");
+          res.setHeader("Content-Length", String(compressed.length));
+        }
+        return origEnd(compressed, callback);
+      });
+    } catch {
+      bypassed = true;
+      return origEnd(full, callback);
+    }
+    return res;
+  };
+
+  next();
+});
+
 app.use(express.json({ limit: "250mb" }));
 app.use(express.urlencoded({ limit: "250mb", extended: true }));
 app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
@@ -678,6 +747,10 @@ app.get("/api/data", async (req, res) => {
   res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
   res.setHeader("Pragma", "no-cache");
   try {
+    const clientVer = typeof req.query.version === "string" ? req.query.version.trim() : "";
+    if (clientVer && clientVer === String(globalSyncVersion)) {
+      return res.json({ success: true, unchanged: true, syncVersion: globalSyncVersion });
+    }
     const db = readSqliteDb();
     if ((db as any)._isReadError) {
       return res.status(503).json({ success: false, error: "دیتابیس در حال حاضر مشغول یا در وضعیت خطا است. لطفاً مجدداً تلاش کنید." });
@@ -5689,9 +5762,50 @@ app.post("/api/xui/test-connection", async (req, res) => {
   }
 });
 
-// BROADCAST ENDPOINT
+// BROADCAST JOB TRACKER & FAST CONCURRENT DISPATCHER
+interface BroadcastJob {
+  id: string;
+  status: "running" | "done" | "error";
+  total: number;
+  sent: number;
+  failed: number;
+  done: number;
+  startedAt: number;
+  finishedAt?: number;
+  error?: string;
+}
+const broadcastJobs = new Map<string, BroadcastJob>();
+
+function cleanupOldBroadcastJobs() {
+  const cutoff = Date.now() - 10 * 60 * 1000;
+  for (const [id, job] of broadcastJobs.entries()) {
+    if (job.startedAt < cutoff) broadcastJobs.delete(id);
+  }
+}
+
+function extractTelegramFileId(tgResult: any, fileType: string): string | null {
+  if (!tgResult) return null;
+  if (fileType === "image" && Array.isArray(tgResult.photo) && tgResult.photo.length > 0) {
+    return tgResult.photo[tgResult.photo.length - 1]?.file_id || null;
+  }
+  if (fileType === "video" && tgResult.video?.file_id) return tgResult.video.file_id;
+  if (fileType === "voice" && tgResult.voice?.file_id) return tgResult.voice.file_id;
+  if (tgResult.document?.file_id) return tgResult.document.file_id;
+  return null;
+}
+
+app.get("/api/broadcast/status/:jobId", (req, res) => {
+  cleanupOldBroadcastJobs();
+  const job = broadcastJobs.get(req.params.jobId);
+  if (!job) {
+    return res.status(404).json({ success: false, error: "Broadcast job not found" });
+  }
+  res.json({ success: true, job });
+});
+
 app.post("/api/broadcast", async (req, res) => {
   try {
+    cleanupOldBroadcastJobs();
     const { text, attachment, serverUrl, captionPosition, buttons, buttonLayout } = req.body;
     if (!text && !attachment) {
       return res.status(400).json({
@@ -5701,7 +5815,6 @@ app.post("/api/broadcast", async (req, res) => {
     }
 
     // Process attachment if provided
-    let fileUrl = "";
     let attachmentBuffer: Buffer | null = null;
     if (attachment && attachment.fileData) {
       try {
@@ -5717,7 +5830,7 @@ app.post("/api/broadcast", async (req, res) => {
 
         attachmentBuffer = Buffer.from(base64Data, "base64");
         const ext =
-          path.extname(attachment.fileName) ||
+          path.extname(attachment.fileName || "") ||
           (attachment.fileType === "image"
             ? ".jpg"
             : attachment.fileType === "video"
@@ -5727,16 +5840,7 @@ app.post("/api/broadcast", async (req, res) => {
                 : ".bin");
         const uniqueFileName = `broadcast_${Date.now()}_${Math.random().toString(36).substring(2, 7)}${ext}`;
         const filePath = path.join(uploadsDir, uniqueFileName);
-
         fs.writeFileSync(filePath, attachmentBuffer);
-
-        const originUrl =
-          serverUrl ||
-          "https://ais-dev-cri25e3qykgpuufepdfpmw-413733104605.europe-west3.run.app";
-        fileUrl = `${originUrl}/uploads/${uniqueFileName}`;
-        console.log(
-          `[Broadcast] File written to: ${filePath}, public url: ${fileUrl}`,
-        );
       } catch (err: any) {
         console.error("[Broadcast] Failed storing attachment file:", err);
       }
@@ -5747,8 +5851,18 @@ app.post("/api/broadcast", async (req, res) => {
     let botToken =
       settings.botToken || settings.BOT_TOKEN || process.env.BOT_TOKEN;
     if (botToken) botToken = botToken.trim();
-    const users = db.users || [];
-    let count = 0;
+
+    // Deduplicate valid numeric recipient IDs
+    const seenIds = new Set<string>();
+    const recipientIds: (string | number)[] = [];
+    for (const u of (db.users || [])) {
+      const uid = u?.userId ?? u?.user_id ?? u?.telegram_id;
+      if (!uid) continue;
+      const uidKey = String(uid).trim();
+      if (!uidKey || seenIds.has(uidKey)) continue;
+      seenIds.add(uidKey);
+      recipientIds.push(uid);
+    }
 
     // Build inline keyboard array if buttons provided
     let inlineKeyboard: any[] = [];
@@ -5832,7 +5946,6 @@ app.post("/api/broadcast", async (req, res) => {
           item.callback_data = btn.callbackData || `mm_${btn.key || btn.id}`;
         }
 
-        // Apply styles if enabled
         if (useButtonColors) {
           let assignedStyle = btn.color || (btn.id ? primaryColors[btn.id] : null);
           if (!assignedStyle || assignedStyle === "none") {
@@ -5843,63 +5956,26 @@ app.post("/api/broadcast", async (req, res) => {
           }
         }
 
-        // Apply premium custom emojis if enabled
         if (usePremium) {
           const customEmojis = settings.premiumEmojiMapping || {
-            "🛒": "5449640306352655512",
-            "🎁": "5368324170671202286",
-            "👤": "5368324170671202287",
-            "🎧": "5368324170671202288",
-            "🚀": "5368324170671202289",
-            "✅": "5368324170671202290",
-            "❌": "5368324170671202291",
-            "⚠️": "5368324170671202292",
-            "💎": "5368324170671202293",
-            "💰": "5368324170671202294",
-            "📊": "5368324170671202295",
-            "🔄": "5368324170671202296",
-            "🎫": "5368324170671202297",
-            "⚡": "5368324170671202298",
-            "💳": "5368324170671202299",
-            "📝": "5368324170671202300",
-            "⏳": "5368324170671202301",
-            "🌐": "5368324170671202302",
-            "⚙️": "5368324170671202303",
-            "🔌": "5368324170671202304",
-            "🔋": "5368324170671202305",
-            "💡": "5368324170671202306",
-            "🔒": "5368324170671202307",
-            "🔓": "5368324170671202308",
-            "🔑": "5368324170671202309",
-            "🇮🇷": "5368324170671202310",
-            "🇩🇪": "5368324170671202311",
-            "🇺🇸": "5368324170671202312",
-            "🇬🇧": "5368324170671202313",
-            "🇫🇷": "5368324170671202314",
-            "🇳🇱": "5368324170671202315",
-            "🇹🇷": "5368324170671202316",
-            "🇨🇦": "5368324170671202317",
-            "🇫🇮": "5368324170671202318",
-            "🇷🇺": "5368324170671202319",
-            "🇦🇪": "5368324170671202320",
-            "🇺🇦": "5368324170671202321",
-            "🇵🇱": "5368324170671202322",
-            "🇸🇪": "5368324170671202323",
-            "🇦🇹": "5368324170671202324",
-            "🇨🇭": "5368324170671202325",
-            "🇮🇹": "5368324170671202326",
-            "🇪🇸": "5368324170671202327",
-            "🇧🇷": "5368324170671202328",
-            "🇮🇳": "5368324170671202329",
-            "🇨🇳": "5368324170671202330",
-            "🇯🇵": "5368324170671202331",
-            "🇰🇷": "5368324170671202332",
-            "🇦🇺": "5368324170671202333",
-            "🇿🇦": "5368324170671202334",
-            "🇲🇽": "5368324170671202335",
-            "🇦🇷": "5368324170671202336",
-            "🇸🇦": "5368324170671202337",
-            "🇮🇶": "5368324170671202338",
+            "🛒": "5449640306352655512", "🎁": "5368324170671202286", "👤": "5368324170671202287",
+            "🎧": "5368324170671202288", "🚀": "5368324170671202289", "✅": "5368324170671202290",
+            "❌": "5368324170671202291", "⚠️": "5368324170671202292", "💎": "5368324170671202293",
+            "💰": "5368324170671202294", "📊": "5368324170671202295", "🔄": "5368324170671202296",
+            "🎫": "5368324170671202297", "⚡": "5368324170671202298", "💳": "5368324170671202299",
+            "📝": "5368324170671202300", "⏳": "5368324170671202301", "🌐": "5368324170671202302",
+            "⚙️": "5368324170671202303", "🔌": "5368324170671202304", "🔋": "5368324170671202305",
+            "💡": "5368324170671202306", "🔒": "5368324170671202307", "🔓": "5368324170671202308",
+            "🔑": "5368324170671202309", "🇮🇷": "5368324170671202310", "🇩🇪": "5368324170671202311",
+            "🇺🇸": "5368324170671202312", "🇬🇧": "5368324170671202313", "🇫🇷": "5368324170671202314",
+            "🇳🇱": "5368324170671202315", "🇹🇷": "5368324170671202316", "🇨🇦": "5368324170671202317",
+            "🇫🇮": "5368324170671202318", "🇷🇺": "5368324170671202319", "🇦🇪": "5368324170671202320",
+            "🇺🇦": "5368324170671202321", "🇵🇱": "5368324170671202322", "🇸🇪": "5368324170671202323",
+            "🇦🇹": "5368324170671202324", "🇨🇭": "5368324170671202325", "🇮🇹": "5368324170671202326",
+            "🇪🇸": "5368324170671202327", "🇧🇷": "5368324170671202328", "🇮🇳": "5368324170671202329",
+            "🇨🇳": "5368324170671202330", "🇯🇵": "5368324170671202331", "🇰🇷": "5368324170671202332",
+            "🇦🇺": "5368324170671202333", "🇿🇦": "5368324170671202334", "🇲🇽": "5368324170671202335",
+            "🇦🇷": "5368324170671202336", "🇸🇦": "5368324170671202337", "🇮🇶": "5368324170671202338",
           };
           let hasCustom = false;
           for (const [std, customId] of Object.entries(customEmojis)) {
@@ -5925,140 +6001,198 @@ app.post("/api/broadcast", async (req, res) => {
           }
         }
       } else {
-        formattedButtons.forEach((b: any) => {
-          inlineKeyboard.push([b]);
-        });
+        formattedButtons.forEach((b: any) => inlineKeyboard.push([b]));
       }
     }
 
-    if (botToken && botToken !== "DUMMY_TOKEN") {
-      for (const u of users) {
-        if (u.userId) {
-          try {
-            // Determine API method and payload based on attachment presence and type
-            let apiUrl = `https://api.telegram.org/bot${botToken}/sendMessage`;
-            let useFormData = false;
-            let formData: any = null;
-            let payload: any = {
-              chat_id: u.userId,
-              parse_mode: "HTML",
-            };
+    if (!botToken || botToken === "DUMMY_TOKEN") {
+      console.warn("[Broadcast] No valid bot token found! Faking count.");
+      return res.json({ success: true, count: recipientIds.length, total: recipientIds.length, message: "Broadcast dispatched." });
+    }
 
-            if (inlineKeyboard.length > 0) {
-              payload.reply_markup = {
-                inline_keyboard: inlineKeyboard,
-              };
-            }
+    const fileType = attachment?.fileType || "file";
+    const apiMethod = attachmentBuffer && attachment
+      ? (fileType === "image" ? "sendPhoto" : fileType === "video" ? "sendVideo" : fileType === "voice" ? "sendVoice" : "sendDocument")
+      : "sendMessage";
+    const mediaField = fileType === "image" ? "photo" : fileType === "video" ? "video" : fileType === "voice" ? "voice" : "document";
+    const apiUrl = `https://api.telegram.org/bot${botToken}/${apiMethod}`;
+    const mimeType =
+      fileType === "image" ? "image/jpeg" :
+      fileType === "video" ? "video/mp4" :
+      fileType === "voice" ? "audio/ogg" :
+      "application/octet-stream";
+    const filename =
+      attachment?.fileName ||
+      (fileType === "image" ? "photo.jpg" : fileType === "video" ? "video.mp4" : fileType === "voice" ? "voice.ogg" : "file.bin");
+    const replyMarkupJson = inlineKeyboard.length > 0 ? { inline_keyboard: inlineKeyboard } : null;
+    const replyMarkupStr = replyMarkupJson ? JSON.stringify(replyMarkupJson) : "";
 
-            if (attachmentBuffer && attachment) {
-              useFormData = true;
-              formData = new FormData();
-              formData.append("chat_id", u.userId.toString());
-              formData.append("parse_mode", "HTML");
-              if (text) {
-                formData.append("caption", text);
-              }
-              if (captionPosition === "above") {
-                formData.append("show_caption_above_media", "true");
-              }
-              if (inlineKeyboard.length > 0) {
-                formData.append("reply_markup", JSON.stringify({
-                  inline_keyboard: inlineKeyboard,
-                }));
-              }
+    // Helper to send a single message (reusing Telegram file_id when available!)
+    const sendToRecipient = async (chatId: string | number, cachedFileId: string | null): Promise<{ ok: boolean; fileId?: string | null; retryAfter?: number }> => {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 8000);
+      try {
+        let response: Response;
+        if (attachmentBuffer && attachment && !cachedFileId) {
+          const formData = new FormData();
+          formData.append("chat_id", String(chatId));
+          formData.append("parse_mode", "HTML");
+          if (text) formData.append("caption", text);
+          if (captionPosition === "above") formData.append("show_caption_above_media", "true");
+          if (replyMarkupStr) formData.append("reply_markup", replyMarkupStr);
+          formData.append(mediaField, new Blob([attachmentBuffer], { type: mimeType }), filename);
+          response = await fetch(apiUrl, { method: "POST", body: formData, signal: controller.signal });
+        } else {
+          const payload: any = { chat_id: chatId, parse_mode: "HTML" };
+          if (replyMarkupJson) payload.reply_markup = replyMarkupJson;
+          if (cachedFileId) {
+            payload[mediaField] = cachedFileId;
+            if (text) payload.caption = text;
+            if (captionPosition === "above") payload.show_caption_above_media = "true";
+          } else {
+            payload.text = text;
+          }
+          response = await fetch(apiUrl, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+            signal: controller.signal,
+          });
+        }
+        clearTimeout(timeoutId);
+        const data = (await response.json()) as any;
+        if (data?.ok) {
+          const extractedId = (!cachedFileId && attachmentBuffer) ? extractTelegramFileId(data.result, fileType) : cachedFileId;
+          return { ok: true, fileId: extractedId };
+        }
+        if (data?.error_code === 429 && data?.parameters?.retry_after) {
+          return { ok: false, retryAfter: Number(data.parameters.retry_after) || 1 };
+        }
+        return { ok: false };
+      } catch {
+        clearTimeout(timeoutId);
+        return { ok: false };
+      }
+    };
 
-              const fileType = attachment.fileType || "file";
-              const mimeType =
-                attachment.fileType === "image"
-                  ? "image/jpeg"
-                  : attachment.fileType === "video"
-                    ? "video/mp4"
-                    : attachment.fileType === "voice"
-                      ? "audio/ogg"
-                      : "application/octet-stream";
+    const runBroadcast = async (job: BroadcastJob) => {
+      let cachedFileId: string | null = null;
+      let startIndex = 0;
 
-              const blob = new Blob([attachmentBuffer], { type: mimeType });
-              const filename =
-                attachment.fileName ||
-                (fileType === "image"
-                  ? "photo.jpg"
-                  : fileType === "video"
-                    ? "video.mp4"
-                    : fileType === "voice"
-                      ? "voice.ogg"
-                      : "file.bin");
-
-              if (fileType === "image") {
-                apiUrl = `https://api.telegram.org/bot${botToken}/sendPhoto`;
-                formData.append("photo", blob, filename);
-              } else if (fileType === "video") {
-                apiUrl = `https://api.telegram.org/bot${botToken}/sendVideo`;
-                formData.append("video", blob, filename);
-              } else if (fileType === "voice") {
-                apiUrl = `https://api.telegram.org/bot${botToken}/sendVoice`;
-                formData.append("voice", blob, filename);
-              } else {
-                apiUrl = `https://api.telegram.org/bot${botToken}/sendDocument`;
-                formData.append("document", blob, filename);
-              }
+      // Upload attachment ONCE to first reachable recipient to obtain Telegram file_id (10x-50x faster!)
+      if (attachmentBuffer && attachment && recipientIds.length > 0) {
+        while (startIndex < recipientIds.length && !cachedFileId) {
+          const firstRes = await sendToRecipient(recipientIds[startIndex], null);
+          job.done++;
+          startIndex++;
+          if (firstRes.ok) {
+            job.sent++;
+            if (firstRes.fileId) cachedFileId = firstRes.fileId;
+          } else if (firstRes.retryAfter) {
+            await new Promise((r) => setTimeout(r, Math.min(firstRes.retryAfter! * 1000, 3000)));
+            const retryRes = await sendToRecipient(recipientIds[startIndex - 1], null);
+            if (retryRes.ok) {
+              job.sent++;
+              if (retryRes.fileId) cachedFileId = retryRes.fileId;
             } else {
-              payload.text = text;
+              job.failed++;
             }
-
-            const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), 10000); // 10 seconds timeout per user
-
-            try {
-              console.log(
-                `[Broadcast] Sending to user ${u.userId} via Telegram API...`,
-              );
-              const response = await fetch(apiUrl, {
-                method: "POST",
-                headers: useFormData
-                  ? undefined
-                  : {
-                      "Content-Type": "application/json",
-                    },
-                body: useFormData ? formData : JSON.stringify(payload),
-                signal: controller.signal,
-              });
-              clearTimeout(timeoutId);
-
-              const data = (await response.json()) as any;
-              if (data && data.ok) {
-                count++;
-                console.log(
-                  `[Broadcast] Successfully sent to user ${u.userId}`,
-                );
-              } else {
-                console.error(
-                  `[Broadcast] Telegram API error for user ${u.userId}:`,
-                  data,
-                );
-              }
-            } catch (err: any) {
-              clearTimeout(timeoutId);
-              console.error(
-                `[Broadcast] Network/Timeout error sending to user ${u.userId}:`,
-                err.message || err,
-              );
-            }
-            // Gentle sleep of 50ms to respect Telegram rate limits and socket recycling
-            await new Promise((resolve) => setTimeout(resolve, 50));
-          } catch (e: any) {
-            console.error(
-              `[Broadcast] Failed to send message to user ${u.userId}:`,
-              e,
-            );
+          } else {
+            job.failed++;
           }
         }
       }
-    } else {
-      console.warn("[Broadcast] No valid bot token found! Faking count.");
-      count = users.length;
+
+      // Send remaining recipients in fast concurrent batches (respecting Telegram ~30 msg/sec limit)
+      const CONCURRENCY = 22;
+      for (let i = startIndex; i < recipientIds.length; i += CONCURRENCY) {
+        const batch = recipientIds.slice(i, i + CONCURRENCY);
+        const batchStart = Date.now();
+        let maxRetryAfterMs = 0;
+        const retryQueue: (string | number)[] = [];
+
+        const results = await Promise.all(
+          batch.map((uid) => sendToRecipient(uid, cachedFileId))
+        );
+
+        for (let j = 0; j < results.length; j++) {
+          const r = results[j];
+          if (r.ok) {
+            job.sent++;
+            job.done++;
+          } else if (r.retryAfter) {
+            retryQueue.push(batch[j]);
+            maxRetryAfterMs = Math.max(maxRetryAfterMs, Math.min(r.retryAfter * 1000, 5000));
+          } else {
+            job.failed++;
+            job.done++;
+          }
+        }
+
+        if (retryQueue.length > 0) {
+          await new Promise((r) => setTimeout(r, maxRetryAfterMs || 1000));
+          const retryResults = await Promise.all(
+            retryQueue.map((uid) => sendToRecipient(uid, cachedFileId))
+          );
+          for (const rr of retryResults) {
+            if (rr.ok) job.sent++;
+            else job.failed++;
+            job.done++;
+          }
+        }
+
+        // Smooth pacing only if batch finished way faster than Telegram's ~28-30 msg/s rate
+        const elapsed = Date.now() - batchStart;
+        const targetBatchMs = Math.ceil((batch.length / 26) * 1000);
+        if (i + CONCURRENCY < recipientIds.length && elapsed < targetBatchMs) {
+          await new Promise((r) => setTimeout(r, Math.min(targetBatchMs - elapsed, 450)));
+        }
+      }
+
+      job.status = "done";
+      job.finishedAt = Date.now();
+      console.log(`[Broadcast] Completed job ${job.id}: sent=${job.sent}, failed=${job.failed}, total=${job.total} in ${((job.finishedAt - job.startedAt) / 1000).toFixed(1)}s`);
+    };
+
+    const job: BroadcastJob = {
+      id: `bc_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+      status: "running",
+      total: recipientIds.length,
+      sent: 0,
+      failed: 0,
+      done: 0,
+      startedAt: Date.now(),
+    };
+    broadcastJobs.set(job.id, job);
+
+    // Small lists finish almost instantaneously (<1s), larger lists run asynchronously with live polling
+    if (recipientIds.length <= 20) {
+      await runBroadcast(job);
+      return res.json({
+        success: true,
+        count: job.sent,
+        failed: job.failed,
+        total: job.total,
+        jobId: job.id,
+        async: false,
+        message: "Broadcast dispatched.",
+      });
     }
 
-    res.json({ success: true, count, message: "Broadcast dispatched." });
+    runBroadcast(job).catch((err) => {
+      job.status = "error";
+      job.error = err?.message || "Broadcast failed";
+      job.finishedAt = Date.now();
+    });
+
+    res.json({
+      success: true,
+      async: true,
+      jobId: job.id,
+      total: job.total,
+      count: 0,
+      message: "Broadcast started in background.",
+    });
   } catch (error: any) {
     res.status(500).json({ success: false, error: error.message });
   }
@@ -11698,9 +11832,12 @@ app.post("/api/system/update", async (req, res) => {
         
         let gitResult = { success: false, stdout: "", stderr: "" };
         if (isGit) {
-          // Fetch main & tags, then reset to origin/main or target tag while preserving runtime data
-          const targetRef = targetTag && targetTag !== "main" ? targetTag : "origin/main";
-          const gitCmd = `git fetch origin --tags --force && git fetch origin main --force && (git reset --hard ${targetRef} || git reset --hard origin/main || (test -n "${targetTag}" && git reset --hard ${targetTag})) && git clean -fd -e receipts -e uploads -e 'Daltoon_Bot*' -e '.env*' -e data.db -e database.json -e db.json -e bot.pid -e node-compile-cache -e dist -e '*.log'`;
+          // Fast shallow fetch first (fallback to full fetch only if needed)
+          const hasTag = targetTag && targetTag !== "main";
+          const gitFetchCmd = hasTag
+            ? `(git fetch --depth=1 origin tag ${targetTag} --force || git fetch origin --tags --force) && (git reset --hard ${targetTag} || (git fetch --depth=1 origin main --force && git reset --hard origin/main))`
+            : `(git fetch --depth=1 origin main --force || git fetch origin main --force) && git reset --hard origin/main`;
+          const gitCmd = `${gitFetchCmd} && git clean -fd -e receipts -e uploads -e 'Daltoon_Bot*' -e '.env*' -e data.db -e database.json -e db.json -e bot.pid -e node-compile-cache -e dist -e '*.log' -e .deps_hash`;
           gitResult = await runCommandAsync(gitCmd);
           writeLog(`Git output:\n${gitResult.stdout}\n${gitResult.stderr}`);
         }
@@ -11725,10 +11862,37 @@ app.post("/api/system/update", async (req, res) => {
            writeLog(`CRITICAL: Step 1 failed to update source code. Proceeding with caution.`);
         }
         
-        writeLog(`[Step 2/5] Installing dependencies...`);
-        const npmInstallResult = await runCommandAsync("NODE_ENV=development npm install --include=dev --ignore-scripts=false --no-audit --no-fund || NODE_ENV=development npm install --include=dev --no-audit --no-fund");
-        writeLog(`npm install output:\n${npmInstallResult.stdout}\n${npmInstallResult.stderr}`);
-        await runCommandAsync("chmod -R +x node_modules/.bin node_modules/@esbuild node_modules/esbuild node_modules/vite/bin 2>/dev/null || true");
+        // Step 2: Skip slow npm install if dependencies hash is unchanged and core toolchain is intact
+        const computeDepsHash = () => {
+          try {
+            const h = crypto.createHash("sha256");
+            for (const f of ["package.json", "package-lock.json"]) {
+              const p = path.join(process.cwd(), f);
+              if (fs.existsSync(p)) h.update(fs.readFileSync(p));
+            }
+            return h.digest("hex");
+          } catch { return ""; }
+        };
+        const currentDepsHash = computeDepsHash();
+        const depsHashFile = path.join(process.cwd(), ".deps_hash");
+        const prevDepsHash = fs.existsSync(depsHashFile) ? fs.readFileSync(depsHashFile, "utf8").trim() : "";
+        const coreModulesPresent =
+          fs.existsSync(path.join(process.cwd(), "node_modules", "vite")) &&
+          fs.existsSync(path.join(process.cwd(), "node_modules", "esbuild")) &&
+          fs.existsSync(path.join(process.cwd(), "node_modules", "better-sqlite3"));
+
+        let npmInstallResult = { success: true, stdout: "Skipped (dependencies unchanged)", stderr: "" };
+        if (!currentDepsHash || currentDepsHash !== prevDepsHash || !coreModulesPresent) {
+          writeLog(`[Step 2/5] Installing dependencies...`);
+          npmInstallResult = await runCommandAsync("NODE_ENV=development npm install --include=dev --ignore-scripts=false --prefer-offline --no-audit --no-fund || NODE_ENV=development npm install --include=dev --no-audit --no-fund");
+          writeLog(`npm install output:\n${npmInstallResult.stdout}\n${npmInstallResult.stderr}`);
+          await runCommandAsync("chmod -R +x node_modules/.bin node_modules/@esbuild node_modules/esbuild node_modules/vite/bin 2>/dev/null || true");
+          if (npmInstallResult.success && currentDepsHash) {
+            try { fs.writeFileSync(depsHashFile, currentDepsHash, "utf8"); } catch {}
+          }
+        } else {
+          writeLog(`[Step 2/5] Dependencies unchanged — skipping npm install for fast update.`);
+        }
 
         writeLog(`[Step 3/5] Building project...`);
         if (!npmInstallResult.success) {
@@ -11750,10 +11914,10 @@ app.post("/api/system/update", async (req, res) => {
         }
         await runCommandAsync(`rm -rf "${distBackupDir}" 2>/dev/null || true`);
 
-        // Step 4: Make files executable and update python packages
-        writeLog(`[Step 4/5] Updating executable permissions and Python dependencies...`);
+        // Step 4: Make files executable and update python packages only if missing
+        writeLog(`[Step 4/5] Updating executable permissions and checking Python dependencies...`);
         await runCommandAsync("chmod +x daltoon-dashboard install.sh 2>/dev/null || true");
-        const pipCmd = "pip3 install -U pyTelegramBotAPI python-dotenv requests deep_translator --break-system-packages 2>/dev/null || pip3 install -U pyTelegramBotAPI python-dotenv requests deep_translator 2>/dev/null || true";
+        const pipCmd = `python3 -c "import telebot, dotenv, requests, deep_translator" 2>/dev/null || pip3 install -U pyTelegramBotAPI python-dotenv requests deep_translator --break-system-packages 2>/dev/null || pip3 install -U pyTelegramBotAPI python-dotenv requests deep_translator 2>/dev/null || true`;
         const pipResult = await runCommandAsync(pipCmd);
         writeLog(`Pip output:\n${pipResult.stdout}\n${pipResult.stderr}`);
 

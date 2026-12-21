@@ -88,16 +88,22 @@ export function registerAdminRoutes(app: Express) {
 
   app.post("/api/plan-categories", (req, res) => {
     try {
-      const category = req.body;
+      const category = { ...(req.body || {}) };
+      if (!category.name || !String(category.name).trim()) {
+        return res.status(400).json({ success: false, error: "Category name is required" });
+      }
+      category.name = String(category.name).trim();
       const db = readSqliteDb();
-      if (!db.plan_categories) db.plan_categories = [];
+      if (!Array.isArray(db.plan_categories)) db.plan_categories = [];
 
-      if (category.id) {
+      if (category.id !== undefined && category.id !== null && String(category.id).trim() !== "") {
         const idx = db.plan_categories.findIndex(
-          (c: any) => c.id === category.id,
+          (c: any) => String(c.id) === String(category.id),
         );
         if (idx !== -1) {
           db.plan_categories[idx] = { ...db.plan_categories[idx], ...category };
+        } else {
+          db.plan_categories.push(category);
         }
       } else {
         category.id = Math.random().toString(36).substring(2, 9);
@@ -105,7 +111,7 @@ export function registerAdminRoutes(app: Express) {
       }
 
       writeSqliteDb(db);
-      res.json({ success: true, category });
+      res.json({ success: true, category, categories: db.plan_categories });
     } catch (error: any) {
       res.status(500).json({ success: false, error: error.message });
     }
@@ -115,11 +121,11 @@ export function registerAdminRoutes(app: Express) {
     try {
       const { id } = req.body;
       const db = readSqliteDb();
-      if (db.plan_categories) {
-        db.plan_categories = db.plan_categories.filter((c: any) => c.id !== id);
+      if (Array.isArray(db.plan_categories)) {
+        db.plan_categories = db.plan_categories.filter((c: any) => String(c.id) !== String(id));
         writeSqliteDb(db);
       }
-      res.json({ success: true });
+      res.json({ success: true, categories: db.plan_categories || [] });
     } catch (error: any) {
       res.status(500).json({ success: false, error: error.message });
     }
@@ -474,29 +480,57 @@ export function registerAdminRoutes(app: Express) {
   app.post("/api/vpn-plans", async (req, res) => {
     try {
       const { id, name, durationDays, trafficGb, price, category, configStock } =
-        req.body;
+        req.body || {};
+      const cleanName = typeof name === "string" ? name.trim() : "";
+      if (!cleanName) {
+        return res.status(400).json({ success: false, error: "Plan name is required" });
+      }
+      const parsedDays = Number(durationDays);
+      const parsedTraffic = Number(trafficGb);
+      const parsedPrice = Number(price);
+      if (!Number.isFinite(parsedDays) || parsedDays <= 0) {
+        return res.status(400).json({ success: false, error: "Invalid durationDays" });
+      }
+      if (!Number.isFinite(parsedTraffic) || parsedTraffic <= 0) {
+        return res.status(400).json({ success: false, error: "Invalid trafficGb" });
+      }
+      if (!Number.isFinite(parsedPrice) || parsedPrice < 0) {
+        return res.status(400).json({ success: false, error: "Invalid price" });
+      }
+
       const db = readSqliteDb();
-      if (!db.vpn_plans) db.vpn_plans = [];
-  
+      if (!Array.isArray(db.vpn_plans)) db.vpn_plans = [];
+
+      const planId = id !== undefined && id !== null && String(id).trim() !== ""
+        ? id
+        : "plan_" + Math.random().toString(36).substring(2, 8);
+      const idx = db.vpn_plans.findIndex((p) => String(p.id) === String(planId));
+      const existing = idx >= 0 ? db.vpn_plans[idx] : null;
+
       const nextPlan = {
-        id,
-        name,
-        durationDays: Number(durationDays),
-        trafficGb: Number(trafficGb),
-        price: Number(price),
-        category,
-        configStock: Array.isArray(configStock) ? configStock : [],
+        ...(existing || {}),
+        id: existing ? existing.id : planId,
+        name: cleanName,
+        durationDays: parsedDays,
+        trafficGb: parsedTraffic,
+        price: parsedPrice,
+        category: category !== undefined && category !== null ? String(category) : (existing?.category || ""),
+        configStock: Array.isArray(configStock)
+          ? configStock
+          : (Array.isArray(existing?.configStock) ? existing.configStock : []),
       };
-  
-      const idx = db.vpn_plans.findIndex((p) => p.id === id);
+
       if (idx >= 0) {
         db.vpn_plans[idx] = nextPlan;
       } else {
         db.vpn_plans.push(nextPlan);
       }
-  
-      writeSqliteDb(db);
-      res.json({ success: true, vpnPlans: db.vpn_plans });
+
+      const saved = writeSqliteDb(db);
+      if (!saved) {
+        return res.status(500).json({ success: false, error: "Database write failed" });
+      }
+      res.json({ success: true, vpnPlans: db.vpn_plans, plan: nextPlan });
     } catch (error: any) {
       res.status(500).json({ success: false, error: error.message });
     }
@@ -506,10 +540,13 @@ export function registerAdminRoutes(app: Express) {
     try {
       const { id } = req.body;
       const db = readSqliteDb();
-      if (!db.vpn_plans) db.vpn_plans = [];
+      if (!Array.isArray(db.vpn_plans)) db.vpn_plans = [];
   
-      db.vpn_plans = db.vpn_plans.filter((p) => p.id !== id);
-      writeSqliteDb(db);
+      db.vpn_plans = db.vpn_plans.filter((p) => String(p.id) !== String(id));
+      const saved = writeSqliteDb(db);
+      if (!saved) {
+        return res.status(500).json({ success: false, error: "Database write failed" });
+      }
       res.json({ success: true, vpnPlans: db.vpn_plans });
     } catch (error: any) {
       res.status(500).json({ success: false, error: error.message });

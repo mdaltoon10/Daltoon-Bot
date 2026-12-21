@@ -197,7 +197,7 @@ try {
 const distDir = path.join(rootDir, "dist");
 safeRm(distDir);
 
-let appVersion = "5.2.11";
+let appVersion = "5.3.0";
 try {
   const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf8"));
   if (pkg?.version) appVersion = String(pkg.version);
@@ -220,6 +220,20 @@ async function runViteBuild() {
         "@": path.resolve(rootDir, "src"),
       },
     },
+    build: {
+      target: "es2020",
+      sourcemap: false,
+      rollupOptions: {
+        output: {
+          manualChunks: {
+            "vendor-react": ["react", "react-dom"],
+            "vendor-charts": ["recharts"],
+            "vendor-icons": ["lucide-react"],
+            "vendor-motion": ["motion"],
+          },
+        },
+      },
+    },
   });
 }
 
@@ -239,7 +253,7 @@ await esbuild.build({
   platform: "node",
   format: "cjs",
   packages: "external",
-  sourcemap: true,
+  sourcemap: false,
   outfile: "dist/server.cjs",
   logLevel: "info",
 });

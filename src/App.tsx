@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from "react";
+import React, { useState, useEffect, useRef, useMemo, Suspense, lazy } from "react";
 import {
   LayoutDashboard,
   Activity,
@@ -57,26 +57,26 @@ import {
   initialSubscriptionKeys,
 } from "./data";
 
-// Sub Components
-import DashboardOverview from "./components/DashboardOverview";
-import UserManagement from "./components/UserManagement";
-import { VpnKeysManager } from "./components/VpnKeysManager";
-import TransactionApproval from "./components/TransactionApproval";
-import BotSimulator from "./components/BotSimulator";
-import ServerManagement from "./components/ServerManagement";
-import ColleaguesManagement from "./components/ColleaguesManagement";
-import ColleagueAccounts from "./components/ColleagueAccounts";
-import SettingsPanel from "./components/SettingsPanel";
-import BotButtonsPanel from "./components/BotButtonsPanel";
-import GiftCodeManager from "./components/GiftCodeManager";
-import TicketManager from "./components/TicketManager";
+// Sub Components (code-split via React.lazy for dramatically faster initial dashboard load)
+const DashboardOverview = lazy(() => import("./components/DashboardOverview"));
+const UserManagement = lazy(() => import("./components/UserManagement"));
+const VpnKeysManager = lazy(() => import("./components/VpnKeysManager").then((m) => ({ default: m.VpnKeysManager })));
+const TransactionApproval = lazy(() => import("./components/TransactionApproval"));
+const BotSimulator = lazy(() => import("./components/BotSimulator"));
+const ServerManagement = lazy(() => import("./components/ServerManagement"));
+const ColleaguesManagement = lazy(() => import("./components/ColleaguesManagement"));
+const ColleagueAccounts = lazy(() => import("./components/ColleagueAccounts"));
+const SettingsPanel = lazy(() => import("./components/SettingsPanel"));
+const BotButtonsPanel = lazy(() => import("./components/BotButtonsPanel"));
+const GiftCodeManager = lazy(() => import("./components/GiftCodeManager"));
+const TicketManager = lazy(() => import("./components/TicketManager"));
+const BotLogs = lazy(() => import("./components/BotLogs"));
+const MonitoringDashboard = lazy(() => import("./components/MonitoringDashboard"));
+const SetupModal = lazy(() => import("./components/SetupModal"));
+const TelegramMiniApp = lazy(() => import("./components/TelegramMiniApp").then((m) => ({ default: m.TelegramMiniApp })));
 import ConfirmationModal from "./components/ConfirmationModal";
-import BotLogs from "./components/BotLogs";
-import MonitoringDashboard from "./components/MonitoringDashboard";
 import { LoginScreen } from "./components/LoginScreen";
-import SetupModal from "./components/SetupModal";
 import { PwaInstallBanner } from "./components/PwaInstallBanner";
-import { TelegramMiniApp } from "./components/TelegramMiniApp";
 import { themeOptions, getThemeStyles } from "./utils/theme";
 import { motion, AnimatePresence } from "motion/react";
 
@@ -107,7 +107,11 @@ export default function App() {
     Boolean((window as any).Telegram?.WebApp?.initData)
   );
   if (isMiniApp) {
-    return <TelegramMiniApp />;
+    return (
+      <Suspense fallback={<div className="min-h-screen bg-[#0d1117]" />}>
+        <TelegramMiniApp />
+      </Suspense>
+    );
   }
 
   // State initialization with localStorage persistence
@@ -532,7 +536,13 @@ export default function App() {
 
   const CLIENT_VERSION = typeof __APP_VERSION__ !== "undefined" && __APP_VERSION__ ? __APP_VERSION__ : "5.2.4";
   const [appVersion, setAppVersion] = useState<string>(CLIENT_VERSION);
-  const [showSplash, setShowSplash] = useState(true);
+  const [showSplash, setShowSplash] = useState(() => {
+    try {
+      return !sessionStorage.getItem("daltoon_splash_shown");
+    } catch {
+      return true;
+    }
+  });
   const [splashFading, setSplashFading] = useState(false);
 
   useEffect(() => {
@@ -540,14 +550,18 @@ export default function App() {
     if (initEl) {
       initEl.remove();
     }
+    if (!showSplash) return;
+    try {
+      sessionStorage.setItem("daltoon_splash_shown", "1");
+    } catch {}
 
     const timer1 = setTimeout(() => {
       setSplashFading(true);
-    }, 1100);
+    }, 100);
 
     const timer2 = setTimeout(() => {
       setShowSplash(false);
-    }, 1500);
+    }, 320);
 
     return () => {
       clearTimeout(timer1);
@@ -855,6 +869,13 @@ export default function App() {
   const settingsWriteLockUntilRef = useRef<number>(0);
   const lastCustomButtonsSaveAtRef = useRef<number>(0);
   const customButtonsWriteLockUntilRef = useRef<number>(0);
+  const lastVpnPlansSaveAtRef = useRef<number>(0);
+  const vpnPlansWriteLockUntilRef = useRef<number>(0);
+  const lastPlanCategoriesSaveAtRef = useRef<number>(0);
+  const planCategoriesWriteLockUntilRef = useRef<number>(0);
+  const lastSyncVersionRef = useRef<string>("");
+  const inFlightRefreshRef = useRef<boolean>(false);
+  const sseConnectedRef = useRef<boolean>(false);
 
   const handleSetCustomButtons: React.Dispatch<React.SetStateAction<CustomButton[]>> = (updater) => {
     lastCustomButtonsSaveAtRef.current = Date.now();
@@ -862,11 +883,29 @@ export default function App() {
     setCustomButtons(updater);
   };
 
+  const handleSetVpnPlans: React.Dispatch<React.SetStateAction<VpnPlan[]>> = (updater) => {
+    lastVpnPlansSaveAtRef.current = Date.now();
+    vpnPlansWriteLockUntilRef.current = Date.now() + 5000;
+    setVpnPlans(updater);
+  };
+
+  const handleSetPlanCategories: React.Dispatch<React.SetStateAction<PlanCategory[]>> = (updater) => {
+    lastPlanCategoriesSaveAtRef.current = Date.now();
+    planCategoriesWriteLockUntilRef.current = Date.now() + 5000;
+    setPlanCategories(updater);
+  };
+
   const refreshData = async (isAuto: boolean = false) => {
+    if (isAuto && inFlightRefreshRef.current) return;
+    if (isAuto && document.visibilityState !== "visible") return;
     if (!isAuto) setIsRefreshing(true);
+    inFlightRefreshRef.current = true;
     const fetchStartedAt = Date.now();
     try {
-      const response = await fetch("/api/data");
+      const url = isAuto && lastSyncVersionRef.current
+        ? `/api/data?version=${encodeURIComponent(lastSyncVersionRef.current)}`
+        : "/api/data";
+      const response = await fetch(url);
       if (response.status === 401 && !isDemoEnv) {
         localStorage.removeItem("daltoon_dashboard_auth");
         localStorage.removeItem("daltoon_auth_token");
@@ -874,13 +913,34 @@ export default function App() {
         return;
       }
       const json = await response.json();
+      if (json.success && json.unchanged) {
+        return;
+      }
       if (json.success) {
+        if (json.syncVersion !== undefined && json.syncVersion !== null) {
+          lastSyncVersionRef.current = String(json.syncVersion);
+        }
         // Fast direct batched state updates without thread-blocking JSON stringification
         if (json.users) setUsers(json.users);
         if (json.transactions) setTransactions(json.transactions);
         if (json.keys) setKeys(json.keys);
-        if (json.vpnPlans) setVpnPlans(json.vpnPlans);
-        if (json.plan_categories) setPlanCategories(json.plan_categories);
+
+        const vpnPlansSafeToSync =
+          !isAuto ||
+          (fetchStartedAt >= lastVpnPlansSaveAtRef.current &&
+            Date.now() >= vpnPlansWriteLockUntilRef.current);
+        if (json.vpnPlans && vpnPlansSafeToSync) {
+          setVpnPlans(json.vpnPlans);
+        }
+
+        const planCategoriesSafeToSync =
+          !isAuto ||
+          (fetchStartedAt >= lastPlanCategoriesSaveAtRef.current &&
+            Date.now() >= planCategoriesWriteLockUntilRef.current);
+        if (json.plan_categories && planCategoriesSafeToSync) {
+          setPlanCategories(json.plan_categories);
+        }
+
         if (json.inbounds) setInbounds(json.inbounds);
 
         const customButtonsSafeToSync =
@@ -934,6 +994,7 @@ export default function App() {
         }, 2000);
       }
     } finally {
+      inFlightRefreshRef.current = false;
       if (!isAuto) setIsRefreshing(false);
     }
   };
@@ -945,10 +1006,17 @@ export default function App() {
 
   // Real-time synchronization via SSE and Local Event Bus
   useEffect(() => {
+    let debouncedSyncTimer: any = null;
+    const scheduleAutoSync = () => {
+      clearTimeout(debouncedSyncTimer);
+      debouncedSyncTimer = setTimeout(() => {
+        refreshData(true);
+      }, 250);
+    };
+
     // 1. Listen to Local Event Bus (for immediate in-app actions from MiniApp or other tabs)
-    const unsubscribeBus = globalSyncBus.subscribe((event, data) => {
-      console.log("[App.tsx] Instant sync triggered via local bus:", event);
-      refreshData(true);
+    const unsubscribeBus = globalSyncBus.subscribe(() => {
+      scheduleAutoSync();
     });
 
     // 2. Setup Server-Sent Events (SSE) for server-side / Bot / Panel changes
@@ -958,16 +1026,21 @@ export default function App() {
     const connectSSE = () => {
       try {
         eventSource = new EventSource("/api/sync/events");
+        eventSource.onopen = () => {
+          sseConnectedRef.current = true;
+        };
         eventSource.onmessage = (e) => {
           try {
             const parsed = JSON.parse(e.data);
             if (parsed && (parsed.event === "db_write" || parsed.event === "db_changed" || parsed.event === "key_deleted" || parsed.event === "key_renewed" || parsed.event === "key_toggled" || parsed.event === "key_updated")) {
-              console.log("[App.tsx] Live sync SSE notification received:", parsed.event);
-              refreshData(true);
+              if (parsed.version && String(parsed.version) !== lastSyncVersionRef.current) {
+                scheduleAutoSync();
+              }
             }
           } catch (err) {}
         };
         eventSource.onerror = () => {
+          sseConnectedRef.current = false;
           if (eventSource) {
             eventSource.close();
             eventSource = null;
@@ -977,6 +1050,7 @@ export default function App() {
           sseRetryTimer = setTimeout(connectSSE, 5000);
         };
       } catch (e) {
+        sseConnectedRef.current = false;
         clearTimeout(sseRetryTimer);
         sseRetryTimer = setTimeout(connectSSE, 5000);
       }
@@ -987,27 +1061,35 @@ export default function App() {
     // 3. Focus/visibility change sync (when user returns from MiniApp or Telegram bot)
     const handleVisibilityOrFocus = () => {
       if (document.visibilityState === "visible") {
-        refreshData(true);
+        scheduleAutoSync();
       }
     };
     window.addEventListener("visibilitychange", handleVisibilityOrFocus);
     window.addEventListener("focus", handleVisibilityOrFocus);
 
     return () => {
+      sseConnectedRef.current = false;
       unsubscribeBus();
       if (eventSource) eventSource.close();
       clearTimeout(sseRetryTimer);
+      clearTimeout(debouncedSyncTimer);
       window.removeEventListener("visibilitychange", handleVisibilityOrFocus);
       window.removeEventListener("focus", handleVisibilityOrFocus);
     };
   }, []);
 
   useEffect(() => {
-    // Fallback polling interval (defaults to 6 seconds if not specified)
-    const pollSeconds = settings?.autoRefreshInterval && settings.autoRefreshInterval > 0 ? settings.autoRefreshInterval : 6;
+    // Smart fallback polling: relax interval when live SSE stream is active, and skip hidden tabs
+    const configured = settings?.autoRefreshInterval && settings.autoRefreshInterval > 0 ? settings.autoRefreshInterval : 10;
     const interval = setInterval(() => {
-      refreshData(true);
-    }, pollSeconds * 1000);
+      if (document.visibilityState !== "visible") return;
+      if (sseConnectedRef.current) {
+        // When SSE is healthy, rely on fast version-checked pings every tick
+        refreshData(true);
+      } else {
+        refreshData(true);
+      }
+    }, Math.max(configured, sseConnectedRef.current ? 18 : 10) * 1000);
     return () => clearInterval(interval);
   }, [settings?.autoRefreshInterval]);
 
@@ -1602,12 +1684,14 @@ export default function App() {
       <div className="fixed top-[40%] left-[30%] w-[40%] h-[40%] rounded-full bg-indigo-600/3 blur-[140px] pointer-events-none pulse-glow-bg z-0" />
 
       {showSetupModal && (
-        <SetupModal
-          lang={lang}
-          currentSettings={settings}
-          onComplete={handleSetupComplete}
-          onDismiss={handleSetupDismiss}
-        />
+        <Suspense fallback={null}>
+          <SetupModal
+            lang={lang}
+            currentSettings={settings}
+            onComplete={handleSetupComplete}
+            onDismiss={handleSetupDismiss}
+          />
+        </Suspense>
       )}
 
       {/* PWA Install Banner & Prompt Notification */}
@@ -2185,6 +2269,7 @@ export default function App() {
       <main className="flex-1 max-w-7xl w-full mx-auto p-4 md:p-5 space-y-5">
         {/* Tab Content Renderer Selector */}
         <div className="min-h-[400px]">
+          <Suspense fallback={<div className="flex items-center justify-center py-24"><div className="w-7 h-7 border-2 border-indigo-500/30 border-t-indigo-400 rounded-full animate-spin" /></div>}>
           {activeTab === "dashboard" && (
             <DashboardOverview
               inbounds={inbounds}
@@ -2284,9 +2369,9 @@ export default function App() {
           {activeTab === "servers" && (
             <ServerManagement
               vpnPlans={vpnPlans}
-              setVpnPlans={setVpnPlans}
+              setVpnPlans={handleSetVpnPlans}
               planCategories={planCategories}
-              setPlanCategories={setPlanCategories}
+              setPlanCategories={handleSetPlanCategories}
               colleaguePackages={colleaguePackages}
               lang={lang}
               settings={settings}
@@ -2416,6 +2501,7 @@ export default function App() {
           {activeTab === "miniapp" && (
             <TelegramMiniApp onBack={() => setActiveTab("dashboard")} />
           )}
+          </Suspense>
 
           {/* Update Panel Modal */}
           <AnimatePresence>

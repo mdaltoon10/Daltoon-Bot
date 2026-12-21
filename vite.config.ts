@@ -11,12 +11,26 @@ const pkg = JSON.parse(fs.readFileSync(path.resolve(currentDir, 'package.json'),
 export default defineConfig(() => {
   return {
     define: {
-      __APP_VERSION__: JSON.stringify(pkg.version || '5.2.11'),
+      __APP_VERSION__: JSON.stringify(pkg.version || '5.3.0'),
     },
     plugins: [react(), tailwindcss()],
     resolve: {
       alias: {
         '@': path.resolve(currentDir, 'src'),
+      },
+    },
+    build: {
+      target: 'es2020',
+      sourcemap: false,
+      rollupOptions: {
+        output: {
+          manualChunks: {
+            'vendor-react': ['react', 'react-dom'],
+            'vendor-charts': ['recharts'],
+            'vendor-icons': ['lucide-react'],
+            'vendor-motion': ['motion'],
+          },
+        },
       },
     },
     server: {

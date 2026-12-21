@@ -202,8 +202,11 @@ export default function SettingsPanel({
   // Broadcast text states
   const [broadcastText, setBroadcastText] = useState("");
   const [broadcastStatus, setBroadcastStatus] = useState<{
-    type: "success" | "error";
+    type: "success" | "error" | "progress";
     msg: string;
+    sent?: number;
+    failed?: number;
+    total?: number;
   } | null>(null);
   const [isBroadcasting, setIsBroadcasting] = useState(false);
   const [activeAttachment, setActiveAttachment] = useState<{
@@ -462,7 +465,13 @@ export default function SettingsPanel({
     e.preventDefault();
     if (!broadcastText.trim() && !activeAttachment) return;
     setIsBroadcasting(true);
-    setBroadcastStatus(null);
+    setBroadcastStatus({
+      type: "progress",
+      msg: translateText("Preparing ultra-fast broadcast...", "در حال آماده‌سازی و شروع ارسال پرسرعت...", lang),
+      sent: 0,
+      failed: 0,
+      total: 0,
+    });
     try {
       const response = await fetch("/api/broadcast", {
         method: "POST",
@@ -477,20 +486,76 @@ export default function SettingsPanel({
         }),
       });
       const data = await response.json();
-      if (data.success) {
-        setBroadcastStatus({
-          type: "success",
-          msg:
-            translateText("📣 Broadcast message dispatched successfully to all ", "📣 پیام همگانی با موفقیت برای تمامی کاربران فعال ارسال شد (", lang) + (data.count || 0) + translateText(" registered users!", " پیام ارسالی).", lang),
-        });
-        setBroadcastText("");
-        setActiveAttachment(null);
-        setBroadcastButtons([]);
-      } else {
+      if (!data.success) {
         setBroadcastStatus({
           type: "error",
           msg: data.error || "Failed sending broadcast.",
         });
+        return;
+      }
+
+      if (data.async && data.jobId) {
+        const jobId = data.jobId;
+        const totalHint = Number(data.total) || 0;
+        setBroadcastStatus({
+          type: "progress",
+          msg: translateText(`Sending in parallel... 0/${totalHint}`, `در حال ارسال موازی و پرسرعت... ۰ از ${totalHint}`, lang),
+          sent: 0,
+          failed: 0,
+          total: totalHint,
+        });
+
+        let finished = false;
+        while (!finished) {
+          await new Promise((r) => setTimeout(r, 700));
+          const stRes = await fetch(`/api/broadcast/status/${encodeURIComponent(jobId)}`);
+          if (!stRes.ok) break;
+          const stData = await stRes.json();
+          const job = stData?.job;
+          if (!job) break;
+          if (job.status === "running") {
+            setBroadcastStatus({
+              type: "progress",
+              msg: translateText(
+                `Sending... ${job.done}/${job.total} (sent: ${job.sent}, failed: ${job.failed})`,
+                `در حال ارسال... ${job.done} از ${job.total} (موفق: ${job.sent} | ناموفق: ${job.failed})`,
+                lang
+              ),
+              sent: job.sent,
+              failed: job.failed,
+              total: job.total,
+            });
+          } else if (job.status === "done") {
+            finished = true;
+            setBroadcastStatus({
+              type: "success",
+              msg:
+                translateText("📣 Broadcast finished! Sent to ", "📣 ارسال همگانی با موفقیت تمام شد! موفق: ", lang) +
+                `${job.sent}/${job.total}` +
+                (job.failed > 0 ? translateText(` (failed: ${job.failed})`, ` (ناموفق: ${job.failed})`, lang) : ""),
+            });
+            setBroadcastText("");
+            setActiveAttachment(null);
+            setBroadcastButtons([]);
+          } else {
+            finished = true;
+            setBroadcastStatus({
+              type: "error",
+              msg: job.error || "Failed sending broadcast.",
+            });
+          }
+        }
+      } else {
+        setBroadcastStatus({
+          type: "success",
+          msg:
+            translateText("📣 Broadcast message dispatched successfully to ", "📣 پیام همگانی با موفقیت ارسال شد (", lang) +
+            (data.count || 0) +
+            translateText(" users!", " پیام موفق).", lang),
+        });
+        setBroadcastText("");
+        setActiveAttachment(null);
+        setBroadcastButtons([]);
       }
     } catch (err) {
       setBroadcastStatus({
@@ -1524,13 +1589,25 @@ export default function SettingsPanel({
 
           {broadcastStatus && (
             <div
-              className={`p-3 rounded-lg text-xs leading-relaxed ${
+              className={`p-3 rounded-lg text-xs leading-relaxed space-y-2 ${
                 broadcastStatus.type === "success"
                   ? "bg-emerald-500/10 text-emerald-400 border border-emerald-500/20"
-                  : "bg-red-500/10 text-red-400 border border-red-500/20"
+                  : broadcastStatus.type === "progress"
+                    ? "bg-indigo-500/10 text-indigo-300 border border-indigo-500/20"
+                    : "bg-red-500/10 text-red-400 border border-red-500/20"
               }`}
             >
-              {broadcastStatus.msg}
+              <div>{broadcastStatus.msg}</div>
+              {broadcastStatus.type === "progress" && (broadcastStatus.total || 0) > 0 && (
+                <div className="w-full h-1.5 bg-gray-800 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-indigo-500 transition-all duration-300"
+                    style={{
+                      width: `${Math.min(100, Math.round((((broadcastStatus.sent || 0) + (broadcastStatus.failed || 0)) / Math.max(1, broadcastStatus.total || 1)) * 100))}%`,
+                    }}
+                  />
+                </div>
+              )}
             </div>
           )}
 

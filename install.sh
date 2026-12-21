@@ -180,7 +180,7 @@ if [ -d ".git" ]; then
     DEFAULT_REPO="https://github.com/mdaltoon10/Daltoon-Bot"
     REPO_URL=${1:-$DEFAULT_REPO}
     git remote set-url origin "$REPO_URL" &> /dev/null
-    if ! git fetch --all --tags --force || ! (git reset --hard origin/main || git reset --hard origin/master); then
+    if ! (git fetch --depth=1 origin main --force || git fetch --all --tags --force) || ! (git reset --hard origin/main || git reset --hard origin/master); then
         echo -e "${YELLOW}Git update failed. Using tarball fallback...${NC}"
         rm -rf .git
         curl -sL https://github.com/mdaltoon10/Daltoon-Bot/archive/refs/heads/main.tar.gz | tar -xz --overwrite --strip-components=1
@@ -197,7 +197,7 @@ elif [ -d "/opt/daltoon-store/.git" ]; then
     git remote set-url origin "$REPO_URL" &> /dev/null
     
     echo -e "${YELLOW}Fetching latest changes...${NC}"
-    if ! git fetch --all --tags --force || ! (git reset --hard origin/main || git reset --hard origin/master); then
+    if ! (git fetch --depth=1 origin main --force || git fetch --all --tags --force) || ! (git reset --hard origin/main || git reset --hard origin/master); then
         echo -e "${YELLOW}Git update failed (possibly due to index corruption). Using tarball fallback...${NC}"
         rm -rf .git
         curl -sL https://github.com/mdaltoon10/Daltoon-Bot/archive/refs/heads/main.tar.gz | tar -xz --overwrite --strip-components=1
@@ -215,7 +215,7 @@ elif [ ! -f "package.json" ]; then
         echo -e "${YELLOW}Removing existing directory at /opt/daltoon-store...${NC}"
         rm -rf /opt/daltoon-store
     fi
-    git clone "$REPO_URL" /opt/daltoon-store
+    git clone --depth=1 "$REPO_URL" /opt/daltoon-store || git clone "$REPO_URL" /opt/daltoon-store
     cd /opt/daltoon-store || exit
 else
     echo -e "${YELLOW}[3/6] package.json detected but no Git repository found. Running build/install in place...${NC}"
@@ -338,21 +338,34 @@ for (const f of legacyFiles) {
 "
 
 # 5. Install Node-modules and Build project
-echo -e "${GREEN}[4/6] Installing dependencies...${NC}"
-NODE_ENV=development npm install --include=dev --ignore-scripts=false --no-audit --no-fund || NODE_ENV=development npm install --include=dev --no-audit --no-fund
-chmod -R +x node_modules/.bin node_modules/@esbuild node_modules/esbuild node_modules/vite/bin 2>/dev/null || true
+cur_deps_hash=""
+if command -v sha256sum >/dev/null 2>&1; then
+    cur_deps_hash=$(cat package.json package-lock.json 2>/dev/null | sha256sum | awk '{print $1}')
+fi
+prev_deps_hash=$(cat .deps_hash 2>/dev/null || true)
+if [ -z "$cur_deps_hash" ] || [ "$cur_deps_hash" != "$prev_deps_hash" ] || [ ! -d "node_modules/vite" ] || [ ! -d "node_modules/esbuild" ] || [ ! -d "node_modules/better-sqlite3" ]; then
+    echo -e "${GREEN}[4/6] Installing dependencies...${NC}"
+    if NODE_ENV=development npm install --include=dev --ignore-scripts=false --prefer-offline --no-audit --no-fund || NODE_ENV=development npm install --include=dev --no-audit --no-fund; then
+        [ -n "$cur_deps_hash" ] && echo "$cur_deps_hash" > .deps_hash
+    fi
+    chmod -R +x node_modules/.bin node_modules/@esbuild node_modules/esbuild node_modules/vite/bin 2>/dev/null || true
+else
+    echo -e "${GREEN}[4/6] Dependencies unchanged — skipping npm install.${NC}"
+fi
 
 echo -e "${GREEN}[5/6] Building frontend & server targets...${NC}"
 npm run build
 
 # Ensure Python 3 dependencies are completely satisfied
-echo -e "${GREEN}Installing Python 3 dependencies...${NC}"
-if ! command -v pip3 &> /dev/null; then
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get update -y || true
-    apt-get install -yq python3-pip python3-setuptools || true
+echo -e "${GREEN}Checking Python 3 dependencies...${NC}"
+if ! python3 -c "import telebot, dotenv, requests, deep_translator" 2>/dev/null; then
+    if ! command -v pip3 &> /dev/null; then
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -y || true
+        apt-get install -yq python3-pip python3-setuptools || true
+    fi
+    pip3 install -U pyTelegramBotAPI python-dotenv requests deep_translator --break-system-packages 2>/dev/null || pip3 install -U pyTelegramBotAPI python-dotenv requests deep_translator 2>/dev/null || pip install -U pyTelegramBotAPI python-dotenv requests deep_translator 2>/dev/null || true
 fi
-pip3 install -U pyTelegramBotAPI python-dotenv requests deep_translator --break-system-packages 2>/dev/null || pip3 install -U pyTelegramBotAPI python-dotenv requests deep_translator 2>/dev/null || pip install -U pyTelegramBotAPI python-dotenv requests deep_translator 2>/dev/null || true
 
 # 5.5 Configure Dashboard Credentials
 echo -e "${YELLOW}=== Configure Dashboard Settings ===${NC}"

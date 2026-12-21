@@ -106,11 +106,29 @@ function normalizeDbRecords(db: any) {
 let memoryDbCache: DbSchema | null = null;
 let memoryDbCacheTimestamp = 0;
 let memoryDbSnapshot: Record<string, string> = {};
+let lastSqliteDataVersion: number | null = null;
+
+function getSqliteDataVersion(): number | null {
+  try {
+    const row = sqliteDb.pragma("data_version", { simple: true });
+    return typeof row === "number" ? row : Number(row);
+  } catch {
+    return null;
+  }
+}
 
 // Function to read JSON Database, seeding with default templates if not found
 export function readSqliteDb(forceFresh: boolean = false): DbSchema {
-  if (!forceFresh && memoryDbCache && (Date.now() - memoryDbCacheTimestamp < 1000)) {
-    return memoryDbCache;
+  if (!forceFresh && memoryDbCache) {
+    const ageMs = Date.now() - memoryDbCacheTimestamp;
+    if (ageMs < 1500) {
+      return memoryDbCache;
+    }
+    const curVer = getSqliteDataVersion();
+    if (curVer !== null && lastSqliteDataVersion !== null && curVer === lastSqliteDataVersion) {
+      memoryDbCacheTimestamp = Date.now();
+      return memoryDbCache;
+    }
   }
   try {
     const rows = sqliteDb.prepare("SELECT key, value FROM kv").all() as { key: string; value: string }[];
@@ -378,6 +396,7 @@ export function readSqliteDb(forceFresh: boolean = false): DbSchema {
     normalizeDbRecords(db);
     memoryDbCache = db as DbSchema;
     memoryDbCacheTimestamp = Date.now();
+    lastSqliteDataVersion = getSqliteDataVersion();
     return db as DbSchema;
   } catch (err) {
     console.error(
@@ -493,16 +512,20 @@ export function writeSqliteDb(data: DbSchema, isRestore: boolean = false): boole
       memoryDbCacheTimestamp = 0;
     }
     const insert = sqliteDb.prepare("INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)");
+    let wroteAnyKey = false;
     const transaction = sqliteDb.transaction((obj: any) => {
-      let isAnyModified = false;
       for (const key of Object.keys(obj)) {
         if (key.startsWith("_")) continue;
         const val = typeof obj[key] === "string" ? obj[key] : JSON.stringify(obj[key]);
+        // Skip rewriting unchanged keys (huge speedup on single-item edits/deletes)
+        if (!isRestore && Object.prototype.hasOwnProperty.call(memoryDbSnapshot, key) && memoryDbSnapshot[key] === val) {
+          continue;
+        }
         insert.run(key, val);
         memoryDbSnapshot[key] = val;
-        isAnyModified = true;
+        wroteAnyKey = true;
       }
-      return isAnyModified;
+      return wroteAnyKey;
     });
     transaction(data);
     if (!isRestore) {
@@ -521,8 +544,11 @@ export function writeSqliteDb(data: DbSchema, isRestore: boolean = false): boole
       memoryDbCache = data;
     }
     memoryDbCacheTimestamp = Date.now();
+    lastSqliteDataVersion = getSqliteDataVersion();
     clearMiniappDataCache();
-    broadcastSyncChange("db_write");
+    if (wroteAnyKey || isRestore) {
+      broadcastSyncChange("db_write");
+    }
     return true;
   } catch (err: any) {
     console.error("[Database SQLite Write Error]", err.message);
@@ -680,62 +706,83 @@ export function getSystemSettings(db?: any) {
     !fs.existsSync(settings.sslPublicKeyPath) ||
     !fs.existsSync(settings.sslPrivateKeyPath)
   ) {
-    try {
-      const targetDom = (settings.domainName || "").trim();
-      let autoPub = "";
-      let autoPriv = "";
+    const cacheKey = String(settings.domainName || "").trim();
+    const nowMs = Date.now();
+    if (
+      sslAutoLookupCache &&
+      sslAutoLookupCache.domain === cacheKey &&
+      nowMs - sslAutoLookupCache.checkedAt < 60000
+    ) {
+      if (sslAutoLookupCache.pub && sslAutoLookupCache.priv) {
+        settings.sslPublicKeyPath = sslAutoLookupCache.pub;
+        settings.sslPrivateKeyPath = sslAutoLookupCache.priv;
+        if (!settings.domainName && sslAutoLookupCache.detectedDomain) {
+          settings.domainName = sslAutoLookupCache.detectedDomain;
+        }
+      }
+    } else {
+      try {
+        const targetDom = cacheKey;
+        let autoPub = "";
+        let autoPriv = "";
+        let detectedDomain = "";
 
-      const acmeBases = Array.from(new Set(["/root/.acme.sh", path.join(os.homedir(), ".acme.sh")]));
-      if (targetDom) {
-        if (fs.existsSync(`/root/cert/${targetDom}/fullchain.pem`) && fs.existsSync(`/root/cert/${targetDom}/privkey.pem`)) {
-          autoPub = `/root/cert/${targetDom}/fullchain.pem`;
-          autoPriv = `/root/cert/${targetDom}/privkey.pem`;
-        } else if (fs.existsSync(`/etc/letsencrypt/live/${targetDom}/fullchain.pem`) && fs.existsSync(`/etc/letsencrypt/live/${targetDom}/privkey.pem`)) {
-          autoPub = `/etc/letsencrypt/live/${targetDom}/fullchain.pem`;
-          autoPriv = `/etc/letsencrypt/live/${targetDom}/privkey.pem`;
-        } else {
-          for (const acmeBase of acmeBases) {
-            if (fs.existsSync(`${acmeBase}/${targetDom}_ecc/fullchain.cer`) && fs.existsSync(`${acmeBase}/${targetDom}_ecc/${targetDom}.key`)) {
-              autoPub = `${acmeBase}/${targetDom}_ecc/fullchain.cer`;
-              autoPriv = `${acmeBase}/${targetDom}_ecc/${targetDom}.key`;
-              break;
-            } else if (fs.existsSync(`${acmeBase}/${targetDom}/fullchain.cer`) && fs.existsSync(`${acmeBase}/${targetDom}/${targetDom}.key`)) {
-              autoPub = `${acmeBase}/${targetDom}/fullchain.cer`;
-              autoPriv = `${acmeBase}/${targetDom}/${targetDom}.key`;
-              break;
+        const acmeBases = Array.from(new Set(["/root/.acme.sh", path.join(os.homedir(), ".acme.sh")]));
+        if (targetDom) {
+          if (fs.existsSync(`/root/cert/${targetDom}/fullchain.pem`) && fs.existsSync(`/root/cert/${targetDom}/privkey.pem`)) {
+            autoPub = `/root/cert/${targetDom}/fullchain.pem`;
+            autoPriv = `/root/cert/${targetDom}/privkey.pem`;
+          } else if (fs.existsSync(`/etc/letsencrypt/live/${targetDom}/fullchain.pem`) && fs.existsSync(`/etc/letsencrypt/live/${targetDom}/privkey.pem`)) {
+            autoPub = `/etc/letsencrypt/live/${targetDom}/fullchain.pem`;
+            autoPriv = `/etc/letsencrypt/live/${targetDom}/privkey.pem`;
+          } else {
+            for (const acmeBase of acmeBases) {
+              if (fs.existsSync(`${acmeBase}/${targetDom}_ecc/fullchain.cer`) && fs.existsSync(`${acmeBase}/${targetDom}_ecc/${targetDom}.key`)) {
+                autoPub = `${acmeBase}/${targetDom}_ecc/fullchain.cer`;
+                autoPriv = `${acmeBase}/${targetDom}_ecc/${targetDom}.key`;
+                break;
+              } else if (fs.existsSync(`${acmeBase}/${targetDom}/fullchain.cer`) && fs.existsSync(`${acmeBase}/${targetDom}/${targetDom}.key`)) {
+                autoPub = `${acmeBase}/${targetDom}/fullchain.cer`;
+                autoPriv = `${acmeBase}/${targetDom}/${targetDom}.key`;
+                break;
+              }
             }
           }
         }
-      }
 
-      if (!autoPub || !autoPriv) {
-        const rootCertDir = "/root/cert";
-        if (fs.existsSync(rootCertDir)) {
-          // Prefer domain directories over raw IP directories when multiple certs exist
-          const dirs = fs.readdirSync(rootCertDir).sort((a, b) => {
-            const aIsIp = /^(\d{1,3}\.){3}\d{1,3}$/.test(a);
-            const bIsIp = /^(\d{1,3}\.){3}\d{1,3}$/.test(b);
-            if (aIsIp !== bIsIp) return aIsIp ? 1 : -1;
-            return a.localeCompare(b);
-          });
-          for (const dir of dirs) {
-            const pub = path.join(rootCertDir, dir, "fullchain.pem");
-            const priv = path.join(rootCertDir, dir, "privkey.pem");
-            if (fs.existsSync(pub) && fs.existsSync(priv)) {
-              if (!settings.domainName) settings.domainName = dir;
-              autoPub = pub;
-              autoPriv = priv;
-              break;
+        if (!autoPub || !autoPriv) {
+          const rootCertDir = "/root/cert";
+          if (fs.existsSync(rootCertDir)) {
+            // Prefer domain directories over raw IP directories when multiple certs exist
+            const dirs = fs.readdirSync(rootCertDir).sort((a, b) => {
+              const aIsIp = /^(\d{1,3}\.){3}\d{1,3}$/.test(a);
+              const bIsIp = /^(\d{1,3}\.){3}\d{1,3}$/.test(b);
+              if (aIsIp !== bIsIp) return aIsIp ? 1 : -1;
+              return a.localeCompare(b);
+            });
+            for (const dir of dirs) {
+              const pub = path.join(rootCertDir, dir, "fullchain.pem");
+              const priv = path.join(rootCertDir, dir, "privkey.pem");
+              if (fs.existsSync(pub) && fs.existsSync(priv)) {
+                if (!settings.domainName) {
+                  settings.domainName = dir;
+                  detectedDomain = dir;
+                }
+                autoPub = pub;
+                autoPriv = priv;
+                break;
+              }
             }
           }
         }
-      }
 
-      if (autoPub && autoPriv) {
-        settings.sslPublicKeyPath = autoPub;
-        settings.sslPrivateKeyPath = autoPriv;
-      }
-    } catch (e) {}
+        sslAutoLookupCache = { domain: cacheKey, pub: autoPub, priv: autoPriv, detectedDomain, checkedAt: nowMs };
+        if (autoPub && autoPriv) {
+          settings.sslPublicKeyPath = autoPub;
+          settings.sslPrivateKeyPath = autoPriv;
+        }
+      } catch (e) {}
+    }
   }
 
   if (!settings.botToken || String(settings.botToken).trim() === "" || settings.botToken === "DUMMY_TOKEN") {
@@ -748,6 +795,9 @@ export function getSystemSettings(db?: any) {
   return settings;
 }
 
+// Short-lived cache for SSL auto-discovery so getSystemSettings doesn't scan disk on every request
+let sslAutoLookupCache: { domain: string; pub: string; priv: string; detectedDomain: string; checkedAt: number } | null = null;
+
 // Cached miniapp data per-user (cleared on any DB write to stay fresh)
 export const miniappDataCacheMap = new Map<number, { data: any; timestamp: number }>();
 export const clearMiniappDataCache = () => { miniappDataCacheMap.clear(); };
@@ -756,14 +806,24 @@ export const clearMiniappDataCache = () => { miniappDataCacheMap.clear(); };
 export let globalSyncVersion: number = Date.now();
 export const syncSseClients: Set<(data: { version: number; event: string; payload?: any }) => void> = new Set();
 
+let syncBroadcastTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingSyncEvent: { event: string; payload?: any } | null = null;
+
 export function broadcastSyncChange(event: string = "db_changed", payload?: any) {
   globalSyncVersion = Date.now();
   clearMiniappDataCache();
-  syncSseClients.forEach((clientCallback) => {
-    try {
-      clientCallback({ version: globalSyncVersion, event, payload });
-    } catch (err) {
-      // Ignored client error
-    }
-  });
+  pendingSyncEvent = { event, payload };
+  if (syncBroadcastTimer) return;
+  syncBroadcastTimer = setTimeout(() => {
+    const evt = pendingSyncEvent || { event: "db_changed" };
+    pendingSyncEvent = null;
+    syncBroadcastTimer = null;
+    syncSseClients.forEach((clientCallback) => {
+      try {
+        clientCallback({ version: globalSyncVersion, event: evt.event, payload: evt.payload });
+      } catch (err) {
+        // Ignored client error
+      }
+    });
+  }, 120);
 }

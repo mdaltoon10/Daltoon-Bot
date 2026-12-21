@@ -865,7 +865,7 @@ while true; do
             fi
             if [ -d ".git" ]; then
                 git config --global --add safe.directory "$INSTALL_DIR" 2>/dev/null || true
-                if ! (git fetch origin --tags --force && git fetch origin main --force && git reset --hard origin/main && git clean -fd -e receipts -e uploads -e 'Daltoon_Bot*' -e '.env*' -e data.db -e database.json -e db.json -e bot.pid -e node-compile-cache -e dist -e '*.log'); then
+                if ! ((git fetch --depth=1 origin main --force || git fetch origin main --force) && git reset --hard origin/main && git clean -fd -e receipts -e uploads -e 'Daltoon_Bot*' -e '.env*' -e data.db -e database.json -e db.json -e bot.pid -e node-compile-cache -e dist -e '*.log' -e .deps_hash); then
                     echo -e "${YELLOW}Git pull failed, using tarball fallback...${NC}"
                     rm -rf .git
                     curl -sL https://github.com/mdaltoon10/Daltoon-Bot/archive/refs/heads/main.tar.gz | tar -xz --overwrite --strip-components=1
@@ -875,11 +875,23 @@ while true; do
             fi
             cp -r -f "$upd_bak"/* . 2>/dev/null || true
             rm -rf "$upd_bak"
-            NODE_ENV=development npm install --include=dev --ignore-scripts=false --no-audit --no-fund || NODE_ENV=development npm install --include=dev --no-audit --no-fund
-            chmod -R +x node_modules/.bin node_modules/@esbuild node_modules/esbuild node_modules/vite/bin 2>/dev/null || true
+            cur_deps_hash=""
+            if command -v sha256sum >/dev/null 2>&1; then
+                cur_deps_hash=$(cat package.json package-lock.json 2>/dev/null | sha256sum | awk '{print $1}')
+            fi
+            prev_deps_hash=$(cat .deps_hash 2>/dev/null || true)
+            if [ -z "$cur_deps_hash" ] || [ "$cur_deps_hash" != "$prev_deps_hash" ] || [ ! -d "node_modules/vite" ] || [ ! -d "node_modules/esbuild" ] || [ ! -d "node_modules/better-sqlite3" ]; then
+                echo -e "${YELLOW}Installing/updating Node dependencies...${NC}"
+                if NODE_ENV=development npm install --include=dev --ignore-scripts=false --prefer-offline --no-audit --no-fund || NODE_ENV=development npm install --include=dev --no-audit --no-fund; then
+                    [ -n "$cur_deps_hash" ] && echo "$cur_deps_hash" > .deps_hash
+                fi
+                chmod -R +x node_modules/.bin node_modules/@esbuild node_modules/esbuild node_modules/vite/bin 2>/dev/null || true
+            else
+                echo -e "${GREEN}Dependencies unchanged — skipping npm install for fast update.${NC}"
+            fi
             if npm run build && [ -f "$INSTALL_DIR/dist/server.cjs" ]; then
                 rm -rf "$dist_bak" 2>/dev/null || true
-                pip3 install -U pyTelegramBotAPI python-dotenv requests deep_translator --break-system-packages 2>/dev/null || pip3 install -U pyTelegramBotAPI python-dotenv requests deep_translator 2>/dev/null || true
+                python3 -c "import telebot, dotenv, requests, deep_translator" 2>/dev/null || pip3 install -U pyTelegramBotAPI python-dotenv requests deep_translator --break-system-packages 2>/dev/null || pip3 install -U pyTelegramBotAPI python-dotenv requests deep_translator 2>/dev/null || true
                 chmod +x daltoon-dashboard install.sh 2>/dev/null || true
                 start_or_restart_all
                 echo -e "${GREEN}Update finished successfully.${NC}"

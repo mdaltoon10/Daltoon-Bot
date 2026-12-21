@@ -71,6 +71,17 @@ export default function ServerManagement({
   
   const [formError, setFormError] = useState("");
   const [formSuccess, setFormSuccess] = useState(false);
+  const [isSavingPlan, setIsSavingPlan] = useState(false);
+
+  const normalizeNumericInput = (raw: string): string => {
+    const persian = "۰۱۲۳۴۵۶۷۸۹";
+    const arabic = "٠١٢٣٤٥٦٧٨٩";
+    return String(raw || "")
+      .replace(/[۰-۹]/g, (d) => String(persian.indexOf(d)))
+      .replace(/[٠-٩]/g, (d) => String(arabic.indexOf(d)))
+      .replace(/[٬,،\s]/g, "")
+      .replace(/٫/g, ".");
+  };
 
   // Category management states
   const [editingCategoryId, setEditingCategoryId] = useState<string | null>(null);
@@ -193,8 +204,18 @@ export default function ServerManagement({
   };
 
   const handleDeletePricingBox = (id: string) => {
-    setPricingBoxes(prev => prev.filter(box => box.id !== id));
+    const nextBoxes = pricingBoxes.filter(box => box.id !== id);
+    setPricingBoxes(nextBoxes);
     setEditingBoxIds(prev => prev.filter(x => x !== id));
+    const sanitizedBoxes = nextBoxes.map(b => ({
+      ...b,
+      minGb: (b.minGb as any) === "" || b.minGb === undefined || b.minGb === null ? 0 : Number(b.minGb),
+      minDays: (b.minDays as any) === "" || b.minDays === undefined || b.minDays === null ? 0 : Number(b.minDays)
+    }));
+    onSaveSettings({
+      ...settings,
+      customPricingBoxes: sanitizedBoxes
+    });
   };
 
   const handleToggleEditBox = (id: string) => {
@@ -245,11 +266,11 @@ export default function ServerManagement({
 
   const startEditPlan = (plan: VpnPlan) => {
     setEditingPlanId(plan.id);
-    setPlanName(plan.name);
-    setPlanDays(String(plan.durationDays));
-    setPlanTraffic(String(plan.trafficGb));
-    setPlanPrice(String(plan.price));
-    setPlanCategory(plan.category);
+    setPlanName(plan.name || "");
+    setPlanDays(String(plan.durationDays ?? 30));
+    setPlanTraffic(String(plan.trafficGb ?? 30));
+    setPlanPrice(String(plan.price ?? 0));
+    setPlanCategory(plan.category || "");
     setFormError("");
     setFormSuccess(false);
     setShowAddForm(true);
@@ -353,6 +374,7 @@ export default function ServerManagement({
 
   const handleSavePlan = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSavingPlan) return;
     setFormError("");
     setFormSuccess(false);
 
@@ -361,23 +383,47 @@ export default function ServerManagement({
       return;
     }
 
-    const priceNum = Number(planPrice);
-    if (isNaN(priceNum) || priceNum < 0) {
+    const daysNum = Number(normalizeNumericInput(planDays));
+    if (!Number.isFinite(daysNum) || daysNum <= 0) {
+      setFormError(translateText("Invalid duration (days).", "مدت زمان (روز) معتبر وارد کنید.", lang));
+      return;
+    }
+
+    const trafficNum = Number(normalizeNumericInput(planTraffic));
+    if (!Number.isFinite(trafficNum) || trafficNum <= 0) {
+      setFormError(translateText("Invalid traffic volume (GB).", "حجم (گیگابایت) معتبر وارد کنید.", lang));
+      return;
+    }
+
+    const priceNum = Number(normalizeNumericInput(planPrice));
+    if (!Number.isFinite(priceNum) || priceNum < 0) {
       setFormError(translateText("Invalid pricing value.", "مبلغ معتبر وارد کنید.", lang));
       return;
     }
 
     const idToUse = editingPlanId || "plan_" + Math.random().toString(36).substring(2, 8);
+    const existingPlan = editingPlanId
+      ? vpnPlans.find((p) => String(p.id) === String(editingPlanId))
+      : undefined;
 
     const targetPlan: VpnPlan = {
-      id: idToUse,
+      ...(existingPlan || {}),
+      id: existingPlan ? existingPlan.id : idToUse,
       name: planName.trim(),
-      durationDays: Number(planDays) || 30,
-      trafficGb: Number(planTraffic) || 30,
+      durationDays: daysNum,
+      trafficGb: trafficNum,
       price: priceNum,
-      category: planCategory,
-      configStock: [] // Dynamic generation from 3x-ui panel
+      category: planCategory || "",
+      configStock: Array.isArray(existingPlan?.configStock) ? existingPlan.configStock : []
     };
+
+    const previousPlans = vpnPlans;
+    const optimisticPlans = editingPlanId
+      ? vpnPlans.map((p) => (String(p.id) === String(editingPlanId) ? targetPlan : p))
+      : [...vpnPlans, targetPlan];
+
+    setIsSavingPlan(true);
+    setVpnPlans(optimisticPlans);
 
     try {
       const response = await fetch("/api/vpn-plans", {
@@ -385,35 +431,47 @@ export default function ServerManagement({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(targetPlan)
       });
-      const data = await response.json();
-      if (data.success) {
-        setVpnPlans(data.vpnPlans || []);
+      const data = await response.json().catch(() => ({}));
+      if (response.ok && data.success) {
+        if (Array.isArray(data.vpnPlans)) {
+          setVpnPlans(data.vpnPlans);
+        }
         setFormSuccess(true);
         setTimeout(() => {
           setFormSuccess(false);
           setShowAddForm(false);
-        }, 1500);
+          setEditingPlanId(null);
+        }, 250);
       } else {
-        setFormError(translateText("Error writing backend state.", "خطا در ثبت اطلاعات بسته در پایگاه داده.", lang));
+        setVpnPlans(previousPlans);
+        setFormError(data.error || translateText("Error writing backend state.", "خطا در ثبت اطلاعات بسته در پایگاه داده.", lang));
       }
     } catch (err) {
+      setVpnPlans(previousPlans);
       setFormError(translateText("Communication lost with backend container.", "خطا در انتقال اطلاعات با سرور.", lang));
+    } finally {
+      setIsSavingPlan(false);
     }
   };
 
   const handleDeletePlanConfirm = async (id: string) => {
+    const previousPlans = vpnPlans;
+    setVpnPlans(prev => prev.filter(p => String(p.id) !== String(id)));
+    setConfirmDeletingId(null);
     try {
       const response = await fetch("/api/vpn-plans/delete", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id })
       });
-      const data = await response.json();
-      if (data.success) {
-        setVpnPlans(data.vpnPlans || []);
-        setConfirmDeletingId(null);
+      const data = await response.json().catch(() => ({}));
+      if (response.ok && data.success) {
+        if (Array.isArray(data.vpnPlans)) setVpnPlans(data.vpnPlans);
+      } else {
+        setVpnPlans(previousPlans);
       }
     } catch (err) {
+      setVpnPlans(previousPlans);
       console.error(err);
     }
   };
@@ -436,35 +494,46 @@ export default function ServerManagement({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(categoryData)
       });
-      const data = await response.json();
-      if (data.success) {
+      const data = await response.json().catch(() => ({}));
+      if (response.ok && data.success) {
         setEditingCategoryId(null);
         setCatName("");
         setIsAddingCat(false);
-        // Trigger a refresh from parent or update local state
-        const refreshResponse = await fetch("/api/plan-categories");
-        const refreshData = await refreshResponse.json();
-        if (refreshData.success) {
-          setPlanCategories(refreshData.categories);
+        if (Array.isArray(data.categories)) {
+          setPlanCategories(data.categories);
+        } else {
+          const refreshResponse = await fetch("/api/plan-categories");
+          const refreshData = await refreshResponse.json();
+          if (refreshData.success) {
+            setPlanCategories(refreshData.categories);
+          }
         }
+      } else {
+        setCatError(data.error || translateText("Failed to save category", "خطا در ذخیره دسته‌بندی", lang));
       }
     } catch (err) {
+      setCatError(translateText("Connection error", "خطا در ارتباط با سرور", lang));
       console.error(err);
     }
   };
 
   const handleDeleteCategory = async (id: string) => {
+    const previousCats = planCategories;
+    setPlanCategories(prev => prev.filter(c => String(c.id) !== String(id)));
     try {
       const response = await fetch("/api/plan-categories/delete", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id })
       });
-      const data = await response.json();
-      if (data.success) {
-        setPlanCategories(prev => prev.filter(c => c.id !== id));
+      const data = await response.json().catch(() => ({}));
+      if (response.ok && data.success) {
+        if (Array.isArray(data.categories)) setPlanCategories(data.categories);
+      } else {
+        setPlanCategories(previousCats);
       }
     } catch (err) {
+      setPlanCategories(previousCats);
       console.error(err);
     }
   };
@@ -1137,7 +1206,7 @@ export default function ServerManagement({
               </button>
             </div>
 
-            <form onSubmit={handleSavePlan} className="space-y-4">
+            <form onSubmit={handleSavePlan} noValidate className="space-y-4">
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs text-gray-400 font-medium mb-1.5">{translateText("Display Name", "نام بسته (برنزی، VIP طلایی، گیمینگ)", lang)}</label>
@@ -1162,6 +1231,9 @@ export default function ServerManagement({
                         value: cat.name,
                         label: `${cat.emoji} ${cat.name}`,
                       })),
+                      ...(planCategory && !planCategories.some((c) => c.name === planCategory)
+                        ? [{ value: planCategory, label: planCategory }]
+                        : []),
                     ]}
                     title={translateText("Category / Group Name", "دسته‌بندی پنل (نام گروه)", lang)}
                     dir={lang === "fa" ? "rtl" : "ltr"}
@@ -1190,9 +1262,8 @@ export default function ServerManagement({
                 <div>
                   <label className="block text-xs text-gray-400 font-medium mb-1.5">{translateText("Volume Size (GB)", "حجم (گیگابایت)", lang)}</label>
                   <input
-                    type="number"
-                    required
-                    min="1"
+                    type="text"
+                    inputMode="decimal"
                     className="w-full bg-[#1f2937] border border-gray-700 rounded-lg p-2.5 text-xs text-white focus:outline-none focus:border-indigo-500 font-mono font-semibold"
                     value={planTraffic}
                     onChange={(e) => setPlanTraffic(e.target.value)}
@@ -1202,9 +1273,8 @@ export default function ServerManagement({
                 <div>
                   <label className="block text-xs text-gray-400 font-medium mb-1.5">{translateText("Duration (Days)", "مدت زمان (به روز)", lang)}</label>
                   <input
-                    type="number"
-                    required
-                    min="1"
+                    type="text"
+                    inputMode="decimal"
                     className="w-full bg-[#1f2937] border border-gray-700 rounded-lg p-2.5 text-xs text-white focus:outline-none focus:border-indigo-500 font-mono font-semibold"
                     value={planDays}
                     onChange={(e) => setPlanDays(e.target.value)}
@@ -1214,9 +1284,8 @@ export default function ServerManagement({
                 <div>
                   <label className="block text-xs text-gray-400 font-medium mb-1.5">{translateText("Selling Price ", "قیمت مصرف کننده ", lang) + `(${currency})`}</label>
                   <input
-                    type="number"
-                    required
-                    min="0"
+                    type="text"
+                    inputMode="decimal"
                     className="w-full bg-[#1f2937] border border-gray-700 rounded-lg p-2.5 text-xs text-yellow-300 focus:outline-none focus:border-indigo-500 font-mono font-semibold"
                     value={planPrice}
                     onChange={(e) => setPlanPrice(e.target.value)}
@@ -1240,10 +1309,15 @@ export default function ServerManagement({
               <div className="flex gap-2.5 pt-2">
                 <button
                   type="submit"
-                  className="flex-1 py-3 bg-indigo-600 hover:bg-indigo-500 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 cursor-pointer shadow-lg active:scale-95 transition"
+                  disabled={isSavingPlan}
+                  className="flex-1 py-3 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 cursor-pointer shadow-lg active:scale-95 transition"
                 >
-                  <Save className="w-4 h-4" />
-                  {editingPlanId ? (translateText("Save Changes", "ثبت نهایی تغییرات بسته", lang)) : (translateText("Generate & Launch Package", "ایجاد و ذخیره نهایی بسته", lang))}
+                  {isSavingPlan ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+                  {isSavingPlan
+                    ? translateText("Saving...", "در حال ذخیره...", lang)
+                    : editingPlanId
+                      ? translateText("Save Changes", "ثبت نهایی تغییرات بسته", lang)
+                      : translateText("Generate & Launch Package", "ایجاد و ذخیره نهایی بسته", lang)}
                 </button>
                 <button
                   type="button"
@@ -1332,7 +1406,7 @@ export default function ServerManagement({
                         <div className="space-y-1">
                           <h4 className="font-bold text-base text-white">{plan.name}</h4>
                           <span className="inline-block px-2 py-0.5 rounded text-[9px] font-extrabold bg-indigo-500/10 text-indigo-400 border border-indigo-500/20 tracking-wider">
-                            {plan.category.toUpperCase()}
+                            {String(plan.category || "GENERAL").toUpperCase()}
                           </span>
                         </div>
                         <span className="text-xs text-amber-400 font-bold font-mono bg-amber-400/5 border border-amber-400/10 px-2 py-1 rounded-lg">
