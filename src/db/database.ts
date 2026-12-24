@@ -3,13 +3,61 @@ import Database from "better-sqlite3";
 import path from "path";
 import fs from "fs";
 import os from "os";
+import { execFileSync } from "child_process";
 
 export const dbSqlitePath = path.resolve(process.cwd(), "Daltoon_Bot.db");
-export const sqliteDb = new Database(dbSqlitePath);
-sqliteDb.pragma("journal_mode = WAL");
-sqliteDb.pragma("synchronous = NORMAL");
-sqliteDb.pragma("busy_timeout = 10000");
-sqliteDb.exec("CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT)");
+
+function tryRunSafeDbRecovery(reason: string): boolean {
+  const scriptPath = path.resolve(process.cwd(), "scripts", "safe_db_ops.py");
+  if (!fs.existsSync(scriptPath)) {
+    return false;
+  }
+  console.warn(`[Database Recovery] Detected issue (${reason}). Running automatic recovery & backup merge...`);
+  for (const pyBin of ["python3", "python"]) {
+    try {
+      const out = execFileSync(
+        pyBin,
+        [scriptPath, "recover", dbSqlitePath, "/var/backups/daltoon"],
+        { encoding: "utf8", timeout: 60000, stdio: ["ignore", "pipe", "pipe"] }
+      );
+      if (out && out.trim()) console.log(out.trim());
+      return true;
+    } catch (err: any) {
+      if (err?.code === "ENOENT") continue;
+      console.error(`[Database Recovery Error via ${pyBin}]`, err?.stderr ? String(err.stderr).trim() : err?.message || err);
+      return false;
+    }
+  }
+  return false;
+}
+
+function initHealthySqliteConnection(): Database.Database {
+  let db: Database.Database | null = null;
+  try {
+    db = new Database(dbSqlitePath);
+    const qc = db.pragma("quick_check", { simple: true });
+    if (qc !== "ok") {
+      throw new Error(`SQLITE_CORRUPT: quick_check returned ${String(qc)}`);
+    }
+  } catch (err: any) {
+    const msg = String(err?.message || err || "");
+    console.error(`[Database Startup Check] SQLite error on open: ${msg}`);
+    try { if (db) db.close(); } catch {}
+    db = null;
+    if (tryRunSafeDbRecovery(msg)) {
+      db = new Database(dbSqlitePath);
+    } else {
+      throw err;
+    }
+  }
+  db.pragma("journal_mode = WAL");
+  db.pragma("synchronous = NORMAL");
+  db.pragma("busy_timeout = 10000");
+  db.exec("CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT)");
+  return db;
+}
+
+export let sqliteDb: Database.Database = initHealthySqliteConnection();
 
 
 function migrateLegacyJsonToSqlite() {
@@ -398,7 +446,29 @@ export function readSqliteDb(forceFresh: boolean = false): DbSchema {
     memoryDbCacheTimestamp = Date.now();
     lastSqliteDataVersion = getSqliteDataVersion();
     return db as DbSchema;
-  } catch (err) {
+  } catch (err: any) {
+    const msg = String(err?.message || err || "");
+    if (/SQLITE_CORRUPT|malformed|disk image/i.test(msg)) {
+      const nowMs = Date.now();
+      if (nowMs - lastRuntimeRecoveryAttempt > 30000) {
+        lastRuntimeRecoveryAttempt = nowMs;
+        try { sqliteDb.close(); } catch {}
+        if (tryRunSafeDbRecovery(msg)) {
+          try {
+            sqliteDb = new Database(dbSqlitePath);
+            sqliteDb.pragma("journal_mode = WAL");
+            sqliteDb.pragma("synchronous = NORMAL");
+            sqliteDb.pragma("busy_timeout = 10000");
+            memoryDbCache = null;
+            memoryDbSnapshot = {};
+            lastSqliteDataVersion = null;
+            return readSqliteDb(true);
+          } catch (reopenErr) {
+            console.error("[Database Recovery] Reopen failed after recovery:", reopenErr);
+          }
+        }
+      }
+    }
     console.error(
       "[Database] Read error, preventing data wipe! Returning in-memory empty dataset but skipping writes:",
       err,
@@ -420,6 +490,8 @@ export function readSqliteDb(forceFresh: boolean = false): DbSchema {
     } as unknown as DbSchema;
   }
 }
+
+let lastRuntimeRecoveryAttempt = 0;
 
 // Helper to extract database object from SQLite binary buffer (.db file)
 export function extractDbFromSqliteBuffer(buf: Buffer): Record<string, any> {

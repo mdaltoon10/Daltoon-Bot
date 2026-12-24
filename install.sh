@@ -158,15 +158,21 @@ if (bestEnvFile) {
 }
 
 if (bestSqliteDb) {
-  console.log('\x1b[32m[Installer Backup] Saving active SQLite database from ' + bestSqliteDb + ' (Score: ' + bestSqliteScore + ')\x1b[0m');
-  fs.copyFileSync(bestSqliteDb, path.join(BACKUP_DIR, 'Daltoon_Bot.db'));
+  console.log('\x1b[32m[Installer Backup] Safely backing up SQLite database from ' + bestSqliteDb + ' (Score: ' + bestSqliteScore + ')\x1b[0m');
   try {
-    const wal = bestSqliteDb + '-wal';
-    if (fs.existsSync(wal)) fs.copyFileSync(wal, path.join(BACKUP_DIR, 'Daltoon_Bot.db-wal'));
-    // Permanent archive
     const timestamp = Date.now();
-    fs.copyFileSync(bestSqliteDb, path.join(PERMANENT_BACKUP_DIR, 'Daltoon_Bot_' + timestamp + '.db'));
-  } catch(e) {}
+    const safePy = 'import sqlite3, sys; s=sqlite3.connect(sys.argv[1], timeout=15); ok=s.execute(\"PRAGMA quick_check\").fetchall(); assert ok==[(\"ok\",)], str(ok); d=sqlite3.connect(sys.argv[2], timeout=15); s.backup(d); d.commit(); d.close(); s.close()';
+    execSync('python3 -c ' + JSON.stringify(safePy) + ' ' + JSON.stringify(bestSqliteDb) + ' ' + JSON.stringify(path.join(BACKUP_DIR, 'Daltoon_Bot.db')), { stdio: 'pipe', timeout: 30000 });
+    execSync('python3 -c ' + JSON.stringify(safePy) + ' ' + JSON.stringify(bestSqliteDb) + ' ' + JSON.stringify(path.join(PERMANENT_BACKUP_DIR, 'Daltoon_Bot_' + timestamp + '.db')), { stdio: 'pipe', timeout: 30000 });
+    console.log('\x1b[32m[Installer Backup] Verified WAL-safe online backup created.\x1b[0m');
+  } catch (e) {
+    console.warn('\x1b[33m[Installer Backup] SQLite appears corrupt; archiving raw files for automatic recovery merge...\x1b[0m');
+    try { fs.copyFileSync(bestSqliteDb, path.join(BACKUP_DIR, 'Daltoon_Bot.db')); } catch(_) {}
+    try {
+      const wal = bestSqliteDb + '-wal';
+      if (fs.existsSync(wal)) fs.copyFileSync(wal, path.join(BACKUP_DIR, 'Daltoon_Bot.db-wal'));
+    } catch(_) {}
+  }
 }
 
 if (bestJsonDb) {
@@ -261,21 +267,29 @@ function getScore(p) {
   } catch(e) { return -1; }
 }
 
-// 1. Direct restore of SQLite Daltoon_Bot.db (Highest priority)
+// 1. Direct restore of SQLite Daltoon_Bot.db (Highest priority) — NEVER mix stale -wal/-shm files!
 const sqliteBackup = path.join(backupDir, 'Daltoon_Bot.db');
 if (fs.existsSync(sqliteBackup)) {
-  fs.copyFileSync(sqliteBackup, path.join(installDir, 'Daltoon_Bot.db'));
-  if (fs.existsSync(optDir)) {
-    try { fs.copyFileSync(sqliteBackup, path.join(optDir, 'Daltoon_Bot.db')); } catch(e) {}
+  const targetMain = path.join(installDir, 'Daltoon_Bot.db');
+  const targets = [targetMain];
+  if (fs.existsSync(optDir) && path.resolve(optDir) !== path.resolve(installDir)) {
+    targets.push(path.join(optDir, 'Daltoon_Bot.db'));
+  }
+  for (const tgt of targets) {
+    try {
+      for (const ext of ['-wal', '-shm']) {
+        const stale = tgt + ext;
+        if (fs.existsSync(stale)) { try { fs.unlinkSync(stale); } catch(_) {} }
+      }
+      fs.copyFileSync(sqliteBackup, tgt);
+    } catch(e) {}
   }
   const walBackup = path.join(backupDir, 'Daltoon_Bot.db-wal');
   if (fs.existsSync(walBackup)) {
-    fs.copyFileSync(walBackup, path.join(installDir, 'Daltoon_Bot.db-wal'));
-    if (fs.existsSync(optDir)) {
-      try { fs.copyFileSync(walBackup, path.join(optDir, 'Daltoon_Bot.db-wal')); } catch(e) {}
-    }
+    // Only copy WAL if main DB came from a raw corrupt snapshot so safe_db_ops.py can salvage it too
+    try { fs.copyFileSync(walBackup, targetMain + '-wal'); } catch(e) {}
   }
-  console.log('\x1b[32m[Installer] Restored active SQLite Daltoon_Bot.db successfully.\x1b[0m');
+  console.log('\x1b[32m[Installer] Restored active SQLite Daltoon_Bot.db (running recovery verification next).\x1b[0m');
 }
 
 // 2. Check if we have Daltoon_Bot.json in backup
@@ -337,6 +351,12 @@ for (const f of legacyFiles) {
 }
 "
 
+# Automatic SQLite health verification, corruption recovery & backup merge
+if [ -f "scripts/safe_db_ops.py" ]; then
+    chmod +x scripts/safe_db_ops.py 2>/dev/null || true
+    python3 scripts/safe_db_ops.py recover "Daltoon_Bot.db" "$PERMANENT_BACKUP_DIR" "$BACKUP_DIR" || true
+fi
+
 # 5. Install Node-modules and Build project
 cur_deps_hash=""
 if command -v sha256sum >/dev/null 2>&1; then
@@ -345,7 +365,7 @@ fi
 prev_deps_hash=$(cat .deps_hash 2>/dev/null || true)
 if [ -z "$cur_deps_hash" ] || [ "$cur_deps_hash" != "$prev_deps_hash" ] || [ ! -d "node_modules/vite" ] || [ ! -d "node_modules/esbuild" ] || [ ! -d "node_modules/better-sqlite3" ]; then
     echo -e "${GREEN}[4/6] Installing dependencies...${NC}"
-    if NODE_ENV=development npm install --include=dev --ignore-scripts=false --prefer-offline --no-audit --no-fund || NODE_ENV=development npm install --include=dev --no-audit --no-fund; then
+    if env -u NODE_OPTIONS NODE_ENV=development npm install --include=dev --ignore-scripts=false --prefer-offline --no-audit --no-fund || env -u NODE_OPTIONS NODE_ENV=development npm install --include=dev --no-audit --no-fund; then
         [ -n "$cur_deps_hash" ] && echo "$cur_deps_hash" > .deps_hash
     fi
     chmod -R +x node_modules/.bin node_modules/@esbuild node_modules/esbuild node_modules/vite/bin 2>/dev/null || true
@@ -354,7 +374,7 @@ else
 fi
 
 echo -e "${GREEN}[5/6] Building frontend & server targets...${NC}"
-npm run build
+env -u NODE_OPTIONS npm run build
 
 # Ensure Python 3 dependencies are completely satisfied
 echo -e "${GREEN}Checking Python 3 dependencies...${NC}"
@@ -961,13 +981,13 @@ if [ -d "/opt/daltoon-store" ]; then
 fi
 
 if [ -f "$INSTALL_DIR/dist/server.cjs" ]; then
-    pm2 start "$INSTALL_DIR/dist/server.cjs" --name "daltoon-store" --cwd "$INSTALL_DIR"
+    env -u NODE_OPTIONS NODE_ENV=production pm2 start "$INSTALL_DIR/dist/server.cjs" --name "daltoon-store" --cwd "$INSTALL_DIR"
 elif [ -f "$INSTALL_DIR/server.ts" ]; then
-    pm2 start "$INSTALL_DIR/node_modules/.bin/tsx" --name "daltoon-store" --cwd "$INSTALL_DIR" -- "$INSTALL_DIR/server.ts"
+    env -u NODE_OPTIONS pm2 start "$INSTALL_DIR/node_modules/.bin/tsx" --name "daltoon-store" --cwd "$INSTALL_DIR" -- "$INSTALL_DIR/server.ts"
 fi
 
 if [ -f "$INSTALL_DIR/bot.py" ]; then
-    pm2 start "$INSTALL_DIR/bot.py" --name "daltoon-bot" --interpreter python3 --cwd "$INSTALL_DIR" --max-memory-restart 350M || pm2 start "$INSTALL_DIR/bot.py" --name "daltoon-bot" --interpreter python3 --cwd "$INSTALL_DIR"
+    env -u NODE_OPTIONS pm2 start "$INSTALL_DIR/bot.py" --name "daltoon-bot" --interpreter python3 --cwd "$INSTALL_DIR" --max-memory-restart 350M || env -u NODE_OPTIONS pm2 start "$INSTALL_DIR/bot.py" --name "daltoon-bot" --interpreter python3 --cwd "$INSTALL_DIR"
 fi
 
 # Fallback wrapper at /root/daltoon-store to prevent any "Script not found: /root/daltoon-store" errors

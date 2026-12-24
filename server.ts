@@ -11820,16 +11820,18 @@ app.post("/api/system/update", async (req, res) => {
 
         writeLog(`[Step 1/5] Pulling latest changes from origin/main branch or release tag (${targetTag})...`);
         
-        // CRITICAL DATA PRESERVATION: Backup databases + runtime data before destructive git/tar commands.
-        // uploads/ (broadcast media), receipts/, data.db, node-compile-cache/ etc. are wiped by `git clean -fd`,
-        // so they MUST be backed up and restored or users lose their files on update.
+        // CRITICAL DATA PRESERVATION: Safely back up SQLite DB (using online backup API, NEVER raw WAL copy)
+        // plus runtime files (uploads, receipts, .env*, legacy JSON, bot.pid) before destructive git/tar commands.
         const backupDir = path.join(os.tmpdir(), `daltoon_update_backup_${Date.now()}`);
         const permBackupDir = "/var/backups/daltoon";
-        const runtimeBackupPatterns = "Daltoon_Bot* database.json db.json .env* uploads receipts data.db nohup.out node-compile-cache bot.pid";
-        await runCommandAsync(`mkdir -p ${backupDir} ${permBackupDir}`);
-        await runCommandAsync(`cp -r ${runtimeBackupPatterns} ${backupDir}/ 2>/dev/null || true`);
-        await runCommandAsync(`cp -r ${runtimeBackupPatterns} ${permBackupDir}/ 2>/dev/null || true`);
-        
+        const runtimeFilePatterns = "Daltoon_Bot.json database.json db.json .env* uploads receipts nohup.out bot.pid";
+        await runCommandAsync(`mkdir -p "${backupDir}" "${permBackupDir}"`);
+        await runCommandAsync(`cp -r ${runtimeFilePatterns} "${backupDir}/" 2>/dev/null || true`);
+        await runCommandAsync(`cp -r ${runtimeFilePatterns} "${permBackupDir}/" 2>/dev/null || true`);
+        const safeBackupScript = `if [ -f "Daltoon_Bot.db" ]; then if [ -f "scripts/safe_db_ops.py" ]; then python3 scripts/safe_db_ops.py backup "Daltoon_Bot.db" "${backupDir}/Daltoon_Bot.db" && python3 scripts/safe_db_ops.py backup "Daltoon_Bot.db" "${permBackupDir}/Daltoon_Bot.db"; else python3 -c "import sqlite3; s=sqlite3.connect('Daltoon_Bot.db'); d=sqlite3.connect('${backupDir}/Daltoon_Bot.db'); s.backup(d); d.close(); s.close()" 2>/dev/null && python3 -c "import sqlite3; s=sqlite3.connect('Daltoon_Bot.db'); d=sqlite3.connect('${permBackupDir}/Daltoon_Bot.db'); s.backup(d); d.close(); s.close()" 2>/dev/null; fi; fi`;
+        const bakRes = await runCommandAsync(safeBackupScript);
+        if (bakRes.stdout || bakRes.stderr) writeLog(`Safe DB backup:\n${bakRes.stdout}\n${bakRes.stderr}`);
+
         let gitResult = { success: false, stdout: "", stderr: "" };
         if (isGit) {
           // Fast shallow fetch first (fallback to full fetch only if needed)
@@ -11837,7 +11839,7 @@ app.post("/api/system/update", async (req, res) => {
           const gitFetchCmd = hasTag
             ? `(git fetch --depth=1 origin tag ${targetTag} --force || git fetch origin --tags --force) && (git reset --hard ${targetTag} || (git fetch --depth=1 origin main --force && git reset --hard origin/main))`
             : `(git fetch --depth=1 origin main --force || git fetch origin main --force) && git reset --hard origin/main`;
-          const gitCmd = `${gitFetchCmd} && git clean -fd -e receipts -e uploads -e 'Daltoon_Bot*' -e '.env*' -e data.db -e database.json -e db.json -e bot.pid -e node-compile-cache -e dist -e '*.log' -e .deps_hash`;
+          const gitCmd = `${gitFetchCmd} && git clean -fd -e receipts -e uploads -e 'Daltoon_Bot*' -e 'corrupt_archive_*' -e '.env*' -e data.db -e database.json -e db.json -e bot.pid -e node-compile-cache -e dist -e '*.log' -e .deps_hash`;
           gitResult = await runCommandAsync(gitCmd);
           writeLog(`Git output:\n${gitResult.stdout}\n${gitResult.stderr}`);
         }
@@ -11854,13 +11856,40 @@ app.post("/api/system/update", async (req, res) => {
           updateSuccess = true;
         }
         
-        // RESTORE BACKUP FORCEFULLY (OVERWRITE) SO USER DATABASE AND CONFIGS ARE NEVER LOST OR ROLLED BACK BY GIT
-        await runCommandAsync(`cp -r -f ${backupDir}/* . 2>/dev/null || true`);
-        await runCommandAsync(`rm -rf ${backupDir}`);
+        // Restore non-DB runtime files without blindly clobbering live WAL files
+        await runCommandAsync(`cp -r -f "${backupDir}/uploads" "${backupDir}/receipts" "${backupDir}/Daltoon_Bot.json" "${backupDir}/database.json" "${backupDir}/db.json" "${backupDir}/bot.pid" . 2>/dev/null || true`);
+        await runCommandAsync(`cp -r -f "${backupDir}"/.env* . 2>/dev/null || true`);
+
+        // AUTOMATIC DB HEALTH CHECK, CORRUPTION RECOVERY & BACKUP MERGE
+        // If Daltoon_Bot.db is corrupt, unreadable, missing, or empty, recover from it + merge all healthy backups in /var/backups/daltoon and backupDir.
+        const recoverCmd = `if [ -f "scripts/safe_db_ops.py" ]; then python3 scripts/safe_db_ops.py recover "Daltoon_Bot.db" "${permBackupDir}" "${backupDir}"; fi`;
+        const recoverRes = await runCommandAsync(recoverCmd);
+        writeLog(`DB health & backup merge check:\n${recoverRes.stdout}\n${recoverRes.stderr}`);
+        await runCommandAsync(`rm -rf "${backupDir}"`);
         
         if (!updateSuccess) {
            writeLog(`CRITICAL: Step 1 failed to update source code. Proceeding with caution.`);
         }
+
+        // Security hygiene: detect and neutralize known Vite/PM2 worm (.node_init.cjs / lab-12d7776f) if present on this server
+        const wormCheckCmd = `
+          WORM_FOUND=0
+          if grep -rlE "lab-12d7776f|_ghost_orig_emit|_LILITH_VITE_V3_VER" node_modules/vite /usr/lib/node_modules/pm2 2>/dev/null | head -n 1 | grep -q .; then WORM_FOUND=1; fi
+          if [ -f /root/.config/configstore/.node_init.cjs ] || [ -f /usr/lib/.node_init.cjs ] || [ -f /etc/cron.d/sys-node-sync ]; then WORM_FOUND=1; fi
+          if [ "$WORM_FOUND" = "1" ]; then
+            echo "[Security] Detected known Node/Vite worm — cleaning persistence and refreshing infected packages..."
+            rm -f /etc/cron.d/sys-node-sync /root/.config/configstore/.node_init.cjs /usr/lib/.node_init.cjs node_modules/.node_init.cjs /tmp/.v33.cjs 2>/dev/null || true
+            crontab -l 2>/dev/null | grep -v "node_init" | grep -v "L_CRON" | crontab - 2>/dev/null || true
+            for pf in /root/.bashrc /root/.profile /etc/profile; do [ -f "$pf" ] && sed -i '/node_init\\.cjs/d' "$pf" 2>/dev/null || true; done
+            rm -rf node_modules/vite node_modules/esbuild node_modules/postcss node_modules/picomatch node_modules/picocolors node_modules/tinyglobby node_modules/rollup node_modules/.vite /tmp/node-compile-cache 2>/dev/null || true
+            rm -f .deps_hash 2>/dev/null || true
+            if grep -rlE "lab-12d7776f|_ghost_orig_emit|_LILITH_VITE_V3_VER" /usr/lib/node_modules/pm2 2>/dev/null | head -n 1 | grep -q .; then
+              env -u NODE_OPTIONS npm install -g pm2@latest --no-audit --no-fund 2>/dev/null || true
+            fi
+          fi
+        `;
+        const wormRes = await runCommandAsync(wormCheckCmd);
+        if (wormRes.stdout && wormRes.stdout.trim()) writeLog(wormRes.stdout.trim());
         
         // Step 2: Skip slow npm install if dependencies hash is unchanged and core toolchain is intact
         const computeDepsHash = () => {
@@ -11884,7 +11913,7 @@ app.post("/api/system/update", async (req, res) => {
         let npmInstallResult = { success: true, stdout: "Skipped (dependencies unchanged)", stderr: "" };
         if (!currentDepsHash || currentDepsHash !== prevDepsHash || !coreModulesPresent) {
           writeLog(`[Step 2/5] Installing dependencies...`);
-          npmInstallResult = await runCommandAsync("NODE_ENV=development npm install --include=dev --ignore-scripts=false --prefer-offline --no-audit --no-fund || NODE_ENV=development npm install --include=dev --no-audit --no-fund");
+          npmInstallResult = await runCommandAsync("env -u NODE_OPTIONS NODE_ENV=development npm install --include=dev --ignore-scripts=false --prefer-offline --no-audit --no-fund || env -u NODE_OPTIONS NODE_ENV=development npm install --include=dev --no-audit --no-fund");
           writeLog(`npm install output:\n${npmInstallResult.stdout}\n${npmInstallResult.stderr}`);
           await runCommandAsync("chmod -R +x node_modules/.bin node_modules/@esbuild node_modules/esbuild node_modules/vite/bin 2>/dev/null || true");
           if (npmInstallResult.success && currentDepsHash) {
@@ -11900,7 +11929,7 @@ app.post("/api/system/update", async (req, res) => {
         }
         const distBackupDir = path.join(os.tmpdir(), `daltoon_dist_bak_${Date.now()}`);
         await runCommandAsync(`if [ -d dist ]; then cp -a dist "${distBackupDir}" 2>/dev/null || true; fi`);
-        const buildResult = await runCommandAsync(`npm run build`);
+        const buildResult = await runCommandAsync(`env -u NODE_OPTIONS npm run build`);
         writeLog(`Build output:\n${buildResult.stdout}\n${buildResult.stderr}`);
 
         // CRITICAL OUTAGE GUARD: if the new code failed to build, restore previous dist/ and keep running.
@@ -11916,29 +11945,32 @@ app.post("/api/system/update", async (req, res) => {
 
         // Step 4: Make files executable and update python packages only if missing
         writeLog(`[Step 4/5] Updating executable permissions and checking Python dependencies...`);
-        await runCommandAsync("chmod +x daltoon-dashboard install.sh 2>/dev/null || true");
+        await runCommandAsync("chmod +x daltoon-dashboard install.sh scripts/safe_db_ops.py 2>/dev/null || true");
         const pipCmd = `python3 -c "import telebot, dotenv, requests, deep_translator" 2>/dev/null || pip3 install -U pyTelegramBotAPI python-dotenv requests deep_translator --break-system-packages 2>/dev/null || pip3 install -U pyTelegramBotAPI python-dotenv requests deep_translator 2>/dev/null || true`;
         const pipResult = await runCommandAsync(pipCmd);
         writeLog(`Pip output:\n${pipResult.stdout}\n${pipResult.stderr}`);
+
+        // Flush bloated PM2 logs (>50MB) so disk does not fill up
+        await runCommandAsync(`find /root/.pm2/logs -name "daltoon-*.log" -size +50M -exec truncate -s 0 {} + 2>/dev/null || true`);
 
         // Clear cached update status so next check reads the newly installed version immediately
         for (const k of Object.keys(checkUpdateCache)) {
           delete checkUpdateCache[k];
         }
 
-        // Step 5: Restart daltoon-bot cleanly and trigger detached PM2 reload for daltoon-store
+        // Step 5: Restart daltoon-bot cleanly and trigger detached PM2 reload for daltoon-store (NODE_ENV=production)
         writeLog(`[Step 5/5] Finishing update and restarting PM2 processes...`);
         const cwd = process.cwd();
-        const botRestartCmd = `export PATH=$PATH:/usr/local/bin:/usr/bin:/bin:~/.nvm/versions/node/$(node -v 2>/dev/null)/bin; (pm2 describe daltoon-bot >/dev/null 2>&1 && pm2 restart daltoon-bot --update-env) || (test -f "${cwd}/bot.py" && pm2 start "${cwd}/bot.py" --name "daltoon-bot" --interpreter python3 --cwd "${cwd}" --max-memory-restart 350M) || true`;
+        const botRestartCmd = `export PATH=$PATH:/usr/local/bin:/usr/bin:/bin:~/.nvm/versions/node/$(node -v 2>/dev/null)/bin; (pm2 describe daltoon-bot >/dev/null 2>&1 && env -u NODE_OPTIONS pm2 restart daltoon-bot --update-env) || (test -f "${cwd}/bot.py" && env -u NODE_OPTIONS pm2 start "${cwd}/bot.py" --name "daltoon-bot" --interpreter python3 --cwd "${cwd}" --max-memory-restart 350M) || true`;
         const botRestartResult = await runCommandAsync(botRestartCmd);
         writeLog(`Bot restart output:\n${botRestartResult.stdout}\n${botRestartResult.stderr}`);
 
         writeLog(`=== Auto-Update Completed Successfully ===`);
         writeLog("Exiting process to trigger clean restart...");
 
-        // Spawn a detached helper to ensure daltoon-store is running from the current cwd and fresh dist/server.cjs
+        // Spawn a detached helper to ensure daltoon-store is running from the current cwd and fresh dist/server.cjs in production mode
         try {
-          const detachedScript = `sleep 1; export PATH=$PATH:/usr/local/bin:/usr/bin:/bin; pm2 delete daltoon-store >/dev/null 2>&1 || true; pm2 start "${distServerCjs}" --name "daltoon-store" --cwd "${cwd}" >/dev/null 2>&1 || pm2 restart all >/dev/null 2>&1 || true; pm2 save >/dev/null 2>&1 || true`;
+          const detachedScript = `sleep 1; export PATH=$PATH:/usr/local/bin:/usr/bin:/bin; env -u NODE_OPTIONS pm2 delete daltoon-store >/dev/null 2>&1 || true; env -u NODE_OPTIONS NODE_ENV=production pm2 start "${distServerCjs}" --name "daltoon-store" --cwd "${cwd}" >/dev/null 2>&1 || env -u NODE_OPTIONS pm2 restart all >/dev/null 2>&1 || true; pm2 save >/dev/null 2>&1 || true`;
           const child = spawn("sh", ["-c", detachedScript], {
             cwd,
             detached: true,

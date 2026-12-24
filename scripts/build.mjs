@@ -6,9 +6,14 @@ import { createRequire } from "module";
 const rootDir = process.cwd();
 const require = createRequire(import.meta.url);
 
-// Build child environment without NODE_PATH pollution (prevents resolving global/stale Vite)
+// Build child environment without NODE_PATH pollution or injected NODE_OPTIONS worm hooks
 const buildEnv = { ...process.env };
 delete buildEnv.NODE_PATH;
+if (buildEnv.NODE_OPTIONS && /node_init\.cjs/i.test(buildEnv.NODE_OPTIONS)) {
+  const cleaned = buildEnv.NODE_OPTIONS.replace(/--require\s+\S*\.node_init\.cjs\s*/gi, "").trim();
+  if (cleaned) buildEnv.NODE_OPTIONS = cleaned;
+  else delete buildEnv.NODE_OPTIONS;
+}
 
 const installEnv = { ...buildEnv, NODE_ENV: "development" };
 
@@ -197,7 +202,7 @@ try {
 const distDir = path.join(rootDir, "dist");
 safeRm(distDir);
 
-let appVersion = "5.3.1";
+let appVersion = "5.3.2";
 try {
   const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf8"));
   if (pkg?.version) appVersion = String(pkg.version);
