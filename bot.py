@@ -2237,14 +2237,35 @@ def login_xui(server_id=None, force=False):
                             if is_json_success or is_ok_with_cookies:
                                 success_login = True
                                 
-                                # Check for new csrf token
-                                post_csrf = res.headers.get("X-Csrf-Token") or csrf_token
+                                # 3x-ui rotates <meta name="csrf-token"> after /login without always returning X-Csrf-Token header
+                                post_csrf = res.headers.get("X-Csrf-Token")
                                 if not post_csrf:
                                     match = re.search(r'<meta\s+name="csrf-token"\s+content="([^"]+)"', res.text)
-                                    if match: post_csrf = match.group(1)
+                                    if match:
+                                        post_csrf = match.group(1)
+                                if not post_csrf:
+                                    try:
+                                        panel_page = session.get(f"{base_url}/panel/", timeout=5, verify=False)
+                                        if panel_page.ok:
+                                            pm = re.search(r'<meta\s+name="csrf-token"\s+content="([^"]+)"', panel_page.text)
+                                            if pm:
+                                                post_csrf = pm.group(1)
+                                    except Exception:
+                                        pass
+                                if not post_csrf:
+                                    post_csrf = csrf_token
                                 
                                 if post_csrf:
                                     session.headers.update({"X-Csrf-Token": post_csrf})
+                                try:
+                                    from urllib.parse import urlparse as _up
+                                    _p = _up(base_url)
+                                    session.headers.update({
+                                        "Referer": f"{base_url}/panel/",
+                                        "Origin": f"{_p.scheme}://{_p.netloc}",
+                                    })
+                                except Exception:
+                                    pass
                                     
                                 break
                         except: pass
@@ -2304,15 +2325,48 @@ def login_xui(server_id=None, force=False):
                 err_msg = f"Login failed (Status: {response.status_code})"
                 session.last_login_error = err_msg
                 return False
-                
-            if response.status_code == 200:
-                post_csrf = response.headers.get("X-Csrf-Token")
-                if not post_csrf:
-                    try:
-                        post_csrf = response.json().get("obj", {}).get("csrf")
-                    except: pass
-                if post_csrf:
-                    session.headers.update({"X-Csrf-Token": post_csrf})
+
+            try:
+                resp_json = response.json()
+                if isinstance(resp_json, dict) and resp_json.get("success") is False:
+                    err_msg = f"Login failed: {resp_json.get('msg') or 'rejected'}"
+                    session.last_login_error = err_msg
+                    return False
+            except Exception:
+                resp_json = {}
+
+            # 3x-ui rotates <meta name="csrf-token"> after /login without always returning X-Csrf-Token header
+            post_csrf = response.headers.get("X-Csrf-Token")
+            if not post_csrf and isinstance(resp_json, dict):
+                obj = resp_json.get("obj")
+                if isinstance(obj, dict):
+                    post_csrf = obj.get("csrf")
+            if not post_csrf:
+                pm_body = re.search(r'<meta\s+name="csrf-token"\s+content="([^"]+)"', response.text)
+                if pm_body:
+                    post_csrf = pm_body.group(1)
+            if not post_csrf:
+                try:
+                    panel_page = session.get(f"{base_url}/panel/", timeout=5, verify=False)
+                    if panel_page.ok:
+                        pm = re.search(r'<meta\s+name="csrf-token"\s+content="([^"]+)"', panel_page.text)
+                        if pm:
+                            post_csrf = pm.group(1)
+                except Exception:
+                    pass
+            if not post_csrf:
+                post_csrf = csrf_token
+            if post_csrf:
+                session.headers.update({"X-Csrf-Token": post_csrf})
+            try:
+                from urllib.parse import urlparse as _up
+                _p = _up(base_url)
+                session.headers.update({
+                    "Referer": f"{base_url}/panel/",
+                    "Origin": f"{_p.scheme}://{_p.netloc}",
+                })
+            except Exception:
+                pass
                     
             _last_login_times[cache_key] = now
             return True
@@ -3863,25 +3917,62 @@ def add_vpn_client_api(client_email, traffic_gb, duration_days, client_uuid=None
         web_path = session.login_obj.get("webPath")
 
     reseller_base = base_url.replace("/portal/", "/").rstrip("/") if "/portal/" in base_url else base_url
-    candidate_bases = [reseller_base, base_url, origin]
+    raw_candidate_bases = [reseller_base, base_url, origin]
     if web_path:
-        candidate_bases.append(f"{base_url}/{web_path}")
-        candidate_bases.append(f"{origin}/Daltoon/{web_path}")
-        candidate_bases.append(f"{origin}/{web_path}")
+        raw_candidate_bases.append(f"{base_url}/{web_path}")
+        raw_candidate_bases.append(f"{origin}/Daltoon/{web_path}")
+        raw_candidate_bases.append(f"{origin}/{web_path}")
 
     if "/portal/" in base_url:
         portal_base = base_url.split("/portal/")[0]
-        if portal_base not in candidate_bases:
-            candidate_bases.append(portal_base)
+        raw_candidate_bases.append(portal_base)
         portal_parts = base_url.split("/portal/")
         if len(portal_parts) > 1 and portal_parts[1].strip():
             p_code = portal_parts[1].split("/")[0].split("?")[0]
-            candidate_bases.append(f"{portal_base}/{p_code}")
-            candidate_bases.append(f"{origin}/Daltoon/{p_code}")
-            candidate_bases.append(f"{origin}/{p_code}")
-    if server_sub and server_sub not in candidate_bases:
-        candidate_bases.append(server_sub)
-        candidate_bases.append(f"{urlparse(server_sub).scheme}://{urlparse(server_sub).netloc}")
+            raw_candidate_bases.append(f"{portal_base}/{p_code}")
+            raw_candidate_bases.append(f"{origin}/Daltoon/{p_code}")
+            raw_candidate_bases.append(f"{origin}/{p_code}")
+
+    # Only include server_sub if it shares the same host:port as panelUrl (avoid hanging on :2096 sub port)
+    if server_sub:
+        try:
+            ps = urlparse(server_sub)
+            if ps.netloc and ps.netloc == parsed_base.netloc:
+                raw_candidate_bases.append(server_sub.rstrip("/"))
+        except Exception:
+            pass
+
+    # Preserve strict priority order (never use set() which randomizes order)
+    candidate_bases = []
+    for _cb in raw_candidate_bases:
+        _cb = (_cb or "").strip().rstrip("/")
+        if _cb and _cb not in candidate_bases:
+            candidate_bases.append(_cb)
+
+    def _refresh_csrf_for_base(ses, cb_url):
+        try:
+            rp = ses.get(f"{cb_url}/panel/", timeout=5, verify=False)
+            if rp.ok:
+                m = re.search(r'<meta\s+name="csrf-token"\s+content="([^"]+)"', rp.text)
+                if m:
+                    tok = m.group(1)
+                    ses.headers.update({"X-Csrf-Token": tok})
+                    return tok
+        except Exception:
+            pass
+        return None
+
+    def _build_req_headers(cb_url):
+        p_cb = urlparse(cb_url)
+        h = {
+            "Accept": "application/json",
+            "Referer": f"{cb_url}/panel/",
+            "Origin": f"{p_cb.scheme}://{p_cb.netloc}",
+        }
+        tok = session.headers.get("X-Csrf-Token")
+        if tok:
+            h["X-Csrf-Token"] = tok
+        return h
         
     unified_endpoints = [
         "/panel/api/clients/add",
@@ -3909,10 +4000,9 @@ def add_vpn_client_api(client_email, traffic_gb, duration_days, client_uuid=None
     ]
     
     last_err_msg = ""
-    # Unified Approach
-    for cb in set(candidate_bases):
-        if not cb: continue
-        cb = cb.rstrip("/")
+    # Unified Approach (ordered candidate bases)
+    for cb in candidate_bases:
+        req_headers = _build_req_headers(cb)
         for ep in unified_endpoints:
             unified_url = f"{cb}{ep}"
             unified_payload = {
@@ -3920,33 +4010,49 @@ def add_vpn_client_api(client_email, traffic_gb, duration_days, client_uuid=None
                 "inboundIds": inbound_ids
             }
             try:
-                u_res = session.post(unified_url, json=unified_payload, headers=headers, timeout=10, verify=False)
-                if u_res.status_code == 401:
+                u_res = session.post(unified_url, json=unified_payload, headers=req_headers, timeout=8, verify=False)
+                if u_res.status_code == 403:
+                    # 3x-ui CSRF token may have rotated — refresh from /panel/ and retry once
+                    new_tok = _refresh_csrf_for_base(session, cb)
+                    if new_tok:
+                        req_headers["X-Csrf-Token"] = new_tok
+                        u_res = session.post(unified_url, json=unified_payload, headers=req_headers, timeout=8, verify=False)
+                    if u_res.status_code == 403 and login_xui(server_id, force=True):
+                        session = get_session(server_id=server_id)
+                        req_headers = _build_req_headers(cb)
+                        u_res = session.post(unified_url, json=unified_payload, headers=req_headers, timeout=8, verify=False)
+                elif u_res.status_code == 401:
                     if login_xui(server_id, force=True):
                         session = get_session(server_id=server_id)
-                        u_res = session.post(unified_url, json=unified_payload, headers=headers, timeout=10, verify=False)
-                if u_res.ok and u_res.json().get("success"):
-                    print(f"[Unified API] Successfully added user '{safe_email}' via {unified_url}.")
-                    # Try to extract link directly if Sanaei unified API returned it
+                        req_headers = _build_req_headers(cb)
+                        u_res = session.post(unified_url, json=unified_payload, headers=req_headers, timeout=8, verify=False)
+                if u_res.ok:
                     rj = u_res.json()
-                    obj = rj.get("obj")
-                    extracted = None
-                    if isinstance(obj, str) and obj.startswith("http"): extracted = obj
-                    elif isinstance(obj, dict) and obj.get("link"): extracted = obj.get("link")
-                    elif rj.get("link"): extracted = rj.get("link")
-                    elif rj.get("subLink"): extracted = rj.get("subLink")
-                    return client_uuid, extracted if extracted else build_subscription_url(server_sub, base_url, xui_sub_id), server.get("id") if server else server_id
+                    if rj.get("success"):
+                        print(f"[Unified API] Successfully added user '{safe_email}' via {unified_url}.")
+                        obj = rj.get("obj")
+                        extracted = None
+                        if isinstance(obj, str) and obj.startswith("http"): extracted = obj
+                        elif isinstance(obj, dict) and obj.get("link"): extracted = obj.get("link")
+                        elif rj.get("link"): extracted = rj.get("link")
+                        elif rj.get("subLink"): extracted = rj.get("subLink")
+                        return client_uuid, extracted if extracted else build_subscription_url(server_sub, base_url, xui_sub_id), server.get("id") if server else server_id
+                    elif rj.get("msg"):
+                        last_err_msg = f"Unified API ({ep}): {rj.get('msg')}"
+                        print(f"[Unified API] Rejected at {unified_url}: {rj.get('msg')}")
+                elif u_res.status_code != 404:
+                    last_err_msg = f"Unified API ({ep}): HTTP {u_res.status_code} {u_res.text[:140]}"
             except Exception as e:
-                pass
+                if not last_err_msg:
+                    last_err_msg = f"Unified API ({ep}): {str(e)[:120]}"
 
-    # Classic Loop Fallback
+    # Classic Loop Fallback (ordered candidate bases)
     success_count = 0
     for inb_id in inbound_ids:
         inb_added = False
-        for cb in set(candidate_bases):
-            if not cb: continue
-            cb = cb.rstrip("/")
+        for cb in candidate_bases:
             if inb_added: break
+            req_headers = _build_req_headers(cb)
             for ep in classic_endpoints:
                 classic_url = f"{cb}{ep}"
                 classic_payload = {
@@ -3954,11 +4060,21 @@ def add_vpn_client_api(client_email, traffic_gb, duration_days, client_uuid=None
                     "settings": json.dumps({"clients": [client_config]})
                 }
                 try:
-                    c_res = session.post(classic_url, json=classic_payload, headers=headers, timeout=5, verify=False)
-                    if c_res.status_code == 401:
+                    c_res = session.post(classic_url, json=classic_payload, headers=req_headers, timeout=5, verify=False)
+                    if c_res.status_code == 403:
+                        new_tok = _refresh_csrf_for_base(session, cb)
+                        if new_tok:
+                            req_headers["X-Csrf-Token"] = new_tok
+                            c_res = session.post(classic_url, json=classic_payload, headers=req_headers, timeout=5, verify=False)
+                        if c_res.status_code == 403 and login_xui(server_id, force=True):
+                            session = get_session(server_id=server_id)
+                            req_headers = _build_req_headers(cb)
+                            c_res = session.post(classic_url, json=classic_payload, headers=req_headers, timeout=5, verify=False)
+                    elif c_res.status_code == 401:
                         if login_xui(server_id, force=True):
                             session = get_session(server_id=server_id)
-                            c_res = session.post(classic_url, json=classic_payload, headers=headers, timeout=5, verify=False)
+                            req_headers = _build_req_headers(cb)
+                            c_res = session.post(classic_url, json=classic_payload, headers=req_headers, timeout=5, verify=False)
                     if c_res.ok and c_res.json().get("success"):
                         print(f"[Classic API] Added user '{safe_email}' to inbound {inb_id} via {classic_url}")
                         inb_added = True
@@ -3966,13 +4082,14 @@ def add_vpn_client_api(client_email, traffic_gb, duration_days, client_uuid=None
                         break
                     else:
                         if c_res.status_code != 404:
-                            last_err_msg = f"Classic API (inb {inb_id}): HTTP {c_res.status_code} {c_res.text[:100]}"
+                            last_err_msg = f"Classic API (inb {inb_id}): HTTP {c_res.status_code} {c_res.text[:140]}"
                 except Exception as e:
-                    pass
+                    if not last_err_msg:
+                        last_err_msg = f"Classic API (inb {inb_id}): {str(e)[:120]}"
     if success_count > 0:
         return client_uuid, build_subscription_url(server_sub, base_url, xui_sub_id), server.get("id") if server else server_id
 
-    session.last_error = last_err_msg
+    session.last_error = last_err_msg or "امکان ایجاد کاربر در هیچ‌کدام از اندپوینت‌های پنل وجود نداشت."
     return None, None, None
 
 
@@ -9664,7 +9781,7 @@ def callback_handler(call):
             
             if not sub_link:
                 if not cfg.get("SIMULATOR_MODE"):
-                    session = get_session()
+                    session = get_session(server_id=server_id)
                     last_err = getattr(session, "last_error", "خطای ناشناخته")
                     notify_admins_of_error("ساخت کانفیگ همکار", last_err, f"Colleague ID: {acc_id} / Client Name: {full_name}")
                     bot.send_message(

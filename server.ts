@@ -3253,12 +3253,35 @@ export async function loginXuiPanel(
         jar.parseAndAdd(loginRes);
       }
 
-      let postCsrfToken = loginRes.headers.get("X-Csrf-Token") || csrfToken;
+      let postCsrfToken = loginRes.headers.get("X-Csrf-Token") || "";
       if (!postCsrfToken && bodyText) {
         const match = bodyText.match(/<meta\s+name="csrf-token"\s+content="([^"]+)"/i);
         if (match && match[1]) {
           postCsrfToken = match[1];
         }
+      }
+      // 3x-ui rotates <meta name="csrf-token"> after /login without sending X-Csrf-Token header
+      if (!postCsrfToken) {
+        try {
+          const panelRes = await xuiFetch(`${cleanedUrl.replace(/\/+$/, "")}/panel/`, {
+            method: "GET",
+            headers: {
+              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+              Cookie: jar.getCookieHeaderString(),
+            },
+          }, 5000).catch(() => null);
+          if (panelRes && panelRes.ok) {
+            jar.parseAndAdd(panelRes);
+            const panelHtml = await panelRes.text();
+            const pm = panelHtml.match(/<meta\s+name="csrf-token"\s+content="([^"]+)"/i);
+            if (pm && pm[1]) {
+              postCsrfToken = pm[1];
+            }
+          }
+        } catch {}
+      }
+      if (!postCsrfToken) {
+        postCsrfToken = csrfToken;
       }
 
       const finalCsrf = postCsrfToken || null;

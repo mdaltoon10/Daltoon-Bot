@@ -202,7 +202,7 @@ try {
 const distDir = path.join(rootDir, "dist");
 safeRm(distDir);
 
-let appVersion = "5.3.2";
+let appVersion = "5.3.3";
 try {
   const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf8"));
   if (pkg?.version) appVersion = String(pkg.version);
